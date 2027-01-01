@@ -1,0 +1,40 @@
+{
+  "phase": "load",
+  "phase_barrier_base_port": 31000,
+  "load_policy": "per-workload",
+  "warmup_rounds": 0,
+  "rounds": 1,
+  "round_timeout_sec": 7200,
+  "total_timeout_sec": 14400,
+  "batch_ops": 4096,
+  "value_seed": 4851300051586183745,
+  "phases": {
+    "load": {
+      "trace_dir": "generated/ycsb_c/load"
+    },
+    "workloada": {
+      "trace_dir": "generated/ycsb_a/workloada"
+    },
+    "workloada_uniform": {
+      "trace_dir": "generated/ycsb_a_uniform/workloada_uniform"
+    },
+    "workloadb": {
+      "trace_dir": "generated/ycsb_b/workloadb"
+    },
+    "workloadc": {
+      "trace_dir": "generated/ycsb_c/workloadc"
+    },
+    "workloadd": {
+      "trace_dir": "generated/ycsb_d/workloadd"
+    },
+    "workloade": {
+      "trace_dir": "generated/ycsb_e/workloade"
+    },
+    "workloadf": {
+      "trace_dir": "generated/ycsb_f/workloadf"
+    },
+    "delete": {
+      "trace_dir": "generated/ycsb_delete/delete"
+    }
+  }
+}

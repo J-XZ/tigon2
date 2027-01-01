@@ -1,2042 +1,704 @@
-//
-// Created by Yi Lu on 9/11/18.
-//
-
 #pragma once
 
-#include <atomic>
-#include <list>
-#include <tuple>
 #include <memory>
+#include <optional>
 
-#include "common/CCSet.h"
-#include "common/CCHashTable.h"
-#include "common/CXLMemory.h"
-#include "common/CXL_EBR.h"
-#include "core/Context.h"
-#include "core/CXLTable.h"
 #include "core/Table.h"
-#include "glog/logging.h"
+#include "protocol/Pasha/PolicyClock.h"
+#include "protocol/TwoPLPasha/TwoPLPashaSCCWriteThrough.h"
 
-#include "protocol/Pasha/MigrationManager.h"
-#include "protocol/Pasha/SCCManager.h"
+namespace star {
+enum class RowAccessStatus { kOk, kNotFound, kRetry, kBusy };
+enum class PutStatus { kOk, kRetry, kNeedOwnerGrowth, kOutOfMemory };
+enum class MigrationStatus { kOk, kNotFound, kHwccFull, kSwccFull };
 
-#include <boost/interprocess/offset_ptr.hpp>
+struct TwoPLPashaMetadataShared {
+  uint64_t word0;
+  uint32_t lock_ref;
+  uint8_t second_chance;
+  uint8_t reserved;
+  uint16_t value_len;
 
-namespace star
-{
+  static constexpr uint64_t kLatch = 1ull << 63, kModified = 1ull << 40;
+  static constexpr uint64_t kNext = 1ull << 39, kPrev = 1ull << 38;
+  static constexpr uint64_t kValid = 1ull << 37, kOffset = kValid - 1;
+  static constexpr uint32_t kWriteLockMask = 1u << 31, kReaderUnit = 1u << 16;
+  static constexpr uint32_t kReaders = kWriteLockMask - kReaderUnit;
+  static constexpr auto relaxed = std::memory_order_relaxed;
 
-struct TwoPLPashaSharedDataSCC {
-        TwoPLPashaSharedDataSCC()
-                : tid(0)
-                , flags(0)
-                , ref_cnt(0)
-        {}
+  void initialize(uint64_t word, uint16_t size) {
+    latency_sim::FixedLatencyAtomicStoreRaw(&lock_ref, 0u, relaxed, hw);
+    touch();
+    latency_sim::FixedLatencyMemoryStore(hw, &reserved, uint8_t{0});
+    set_length(size);
+    unlock(word);
+  }
 
-        static constexpr int valid_flag_index = 0;
+  LATENCY_SIM_FORCE_INLINE uint64_t load() const {
+    return latency_sim::FixedLatencyAtomicLoadRaw(&word0, std::memory_order_acquire, hw);
+  }
+  LATENCY_SIM_FORCE_INLINE uint64_t lock() {
+    for (;;) {
+      auto w = latency_sim::FixedLatencyAtomicLoadRaw(&word0, relaxed, hw);
+      if (!(w & kLatch) && latency_sim::FixedLatencyAtomicCompareExchangeRaw(
+          &word0, w, w | kLatch, std::memory_order_acquire, relaxed, hw)) return w;
+      _mm_pause();
+    }
+  }
+  LATENCY_SIM_FORCE_INLINE void publish_locked(uint64_t word) {
+    latency_sim::FixedLatencyAtomicStoreRaw(&word0, word | kLatch, std::memory_order_release, hw);
+  }
+  LATENCY_SIM_FORCE_INLINE void unlock(uint64_t word) {
+    latency_sim::FixedLatencyAtomicStoreRaw(&word0, word & ~kLatch, std::memory_order_release, hw);
+  }
+  void set_bit(uint64_t bit, bool set) {
+    auto word = lock();
+    unlock(set ? word | bit : word & ~bit);
+  }
+  LATENCY_SIM_FORCE_INLINE uint16_t length() const {
+    return latency_sim::FixedLatencyMemoryLoad(hw, &value_len);
+  }
+  LATENCY_SIM_FORCE_INLINE void set_length(uint16_t size) {
+    latency_sim::FixedLatencyMemoryStore(hw, &value_len, size);
+  }
+  LATENCY_SIM_FORCE_INLINE void touch() {
+    latency_sim::FixedLatencyAtomicStoreRaw(&second_chance, uint8_t{1}, relaxed, hw);
+  }
+  LATENCY_SIM_FORCE_INLINE uint32_t locks() const {
+    return latency_sim::FixedLatencyAtomicLoadRaw(&lock_ref, std::memory_order_acquire, hw);
+  }
+  LATENCY_SIM_FORCE_INLINE bool cas(uint32_t &expected, uint32_t desired, std::memory_order order) {
+    return latency_sim::FixedLatencyAtomicCompareExchangeRaw(&lock_ref, expected, desired,
+                                                            order, relaxed, hw);
+  }
+  LATENCY_SIM_FORCE_INLINE void add(uint32_t delta, std::memory_order order) {
+    auto lr = latency_sim::FixedLatencyAtomicLoadRaw(&lock_ref, relaxed, hw);
+    while (!cas(lr, lr + delta, order)) _mm_pause();
+  }
+  void write_lock() {
+    auto lr = locks();
+    while (!cas(lr, lr | kWriteLockMask, std::memory_order_acquire)) _mm_pause();
+    while (locks() & kReaders) _mm_pause();
+  }
+  void write_lock_release(uint64_t word) {
+    publish_locked(word);
+    touch();
+    auto lr = locks();
+    while (!cas(lr, lr & ~kWriteLockMask, std::memory_order_release)) _mm_pause();
+    unlock(word);
+  }
 
-        bool get_flag(int flag_index) {
-                return (flags & (1 << flag_index)) != 0;
-        }
+  RowAccessStatus PinRef() {
+    auto lr = locks();
+    for (;;) {
+      if (lr & kWriteLockMask) {
+        if (!(load() & kValid)) return RowAccessStatus::kRetry;
+        lr = locks();
+      } else if ((lr & UINT16_MAX) == UINT16_MAX) {
+        return RowAccessStatus::kBusy;
+      } else if (cas(lr, lr + 1, std::memory_order_acquire)) {
+        if (load() & kValid) return RowAccessStatus::kOk;
+        add(-1u, std::memory_order_release);
+        return RowAccessStatus::kRetry;
+      }
+      _mm_pause();
+    }
+  }
+};
 
-        void set_flag(int flag_index) {
-                flags |= (1 << flag_index);  // Set the specific bit to 1
-        }
+static_assert(sizeof(TwoPLPashaMetadataShared) == 16);
+static_assert(offsetof(TwoPLPashaMetadataShared, lock_ref) == 8 &&
+              offsetof(TwoPLPashaMetadataShared, second_chance) == 12 &&
+              offsetof(TwoPLPashaMetadataShared, value_len) == 14);
 
-        void clear_flag(int flag_index) {
-                flags &= ~(1 << flag_index);  // Clear the specific bit to 0
-        }
+class SmetaRefGuard {
+ public:
+  explicit SmetaRefGuard(TwoPLPashaMetadataShared *s) : row_(s), status_(s->PinRef()) {}
+  SmetaRefGuard(const SmetaRefGuard &) = delete;
+  ~SmetaRefGuard() {
+    if (status_ == RowAccessStatus::kOk) row_->add(-1u, std::memory_order_release);
+  }
+  RowAccessStatus status() const { return status_; }
 
-        uint64_t tid{ 0 };
-
-        // is_valid
-        uint8_t flags{ 0 };
-
-        // multi-host transaction accessing a cxl row would increase its reference count by 1
-        // a migrated row can only be moved out if its ref_cnt == 0
-        // TODO: should be removed ultimately
-        uint8_t ref_cnt{ 0 };
-
-        // migration policy metadata - keep it here to maintain compatibility with LRU
-        // TODO: should be moved to HWcc ultimately
-        char migration_policy_meta[MigrationManager::migration_policy_meta_size];
-
-        char data[];
+ private:
+  TwoPLPashaMetadataShared *row_;
+  RowAccessStatus status_;
 };
 
 struct TwoPLPashaMetadataLocal {
-        TwoPLPashaMetadataLocal()
-                : tid(0)
-                , is_valid(false)
-                , is_migrated(false)
-                , is_data_modified_since_moved_out(true)
-                , migrated_row(nullptr)
-                , scc_data(nullptr)
-        {
-                // this spinlock will only be shared within a single process
-                pthread_spin_init(&latch, PTHREAD_PROCESS_PRIVATE);
-        }
+  uint32_t latch;
+  uint16_t value_len;
+  uint8_t priv_class_idx;
+  uint8_t flags_and_scc_class;
+  cxl_shm::CxlOffsetPtr<TwoPLPashaMetadataShared, priv> migrated_row;
+  cxl_shm::CxlOffsetPtr<void, priv> scc_data;
+  ClockTrackerNode *clock_node;
+  char data[];
 
-        void lock()
-	{
-                pthread_spin_lock(&latch);
-	}
-
-	void unlock()
-	{
-		pthread_spin_unlock(&latch);
-	}
-
-        pthread_spinlock_t latch;
-
-	uint64_t tid{ 0 };
-
-        bool is_valid{ false };
-
-        bool is_migrated{ false };
-
-        bool is_data_modified_since_moved_out{ true };      // conservatively set this as true by default
-
-        char *migrated_row{ nullptr };
-
-        TwoPLPashaSharedDataSCC *scc_data{ nullptr };
+  static constexpr uint8_t kMigrated = 1, kDirty = 2, kHasData = 4, kDetached = 8;
+  static constexpr size_t bytes(uint8_t idx) { return size_t{64} << idx; }
+  static uint8_t size_class(size_t length) {
+    uint8_t idx = 0;
+    while (bytes(idx) < length + sizeof(TwoPLPashaMetadataLocal)) ++idx;
+    return idx;
+  }
+  LATENCY_SIM_FORCE_INLINE void lock() {
+    constexpr auto relaxed = std::memory_order_relaxed;
+    for (;;) {
+      auto v = latency_sim::FixedLatencyAtomicLoadRaw(&latch, relaxed, priv);
+      if (!v && latency_sim::FixedLatencyAtomicCompareExchangeRaw(
+          &latch, v, 1u, std::memory_order_acquire, relaxed, priv)) return;
+      _mm_pause();
+    }
+  }
+  LATENCY_SIM_FORCE_INLINE void unlock() {
+    latency_sim::FixedLatencyAtomicStoreRaw(&latch, 0u, std::memory_order_release, priv);
+  }
+  LATENCY_SIM_FORCE_INLINE uint8_t flags() const {
+    return latency_sim::FixedLatencyMemoryLoad(priv, &flags_and_scc_class);
+  }
+  LATENCY_SIM_FORCE_INLINE void set_flags(uint8_t v) {
+    latency_sim::FixedLatencyMemoryStore(priv, &flags_and_scc_class, v);
+  }
+  LATENCY_SIM_FORCE_INLINE uint8_t index() const {
+    return latency_sim::FixedLatencyMemoryLoad(priv, &priv_class_idx);
+  }
+  size_t slot_bytes() const { return bytes(index()); }
+  size_t data_capacity() const { return slot_bytes() - sizeof(*this); }
+  size_t scc_capacity() const { return bytes(flags() >> 4); }
+  LATENCY_SIM_FORCE_INLINE uint16_t length() const {
+    return latency_sim::FixedLatencyMemoryLoad(priv, &value_len);
+  }
+  LATENCY_SIM_FORCE_INLINE void set_length(uint16_t size) {
+    latency_sim::FixedLatencyMemoryStore(priv, &value_len, size);
+  }
+  LATENCY_SIM_FORCE_INLINE ClockTrackerNode *node() const {
+    return latency_sim::FixedLatencyMemoryLoad(priv, &clock_node);
+  }
+  LATENCY_SIM_FORCE_INLINE void set_node(ClockTrackerNode *node) {
+    latency_sim::FixedLatencyMemoryStore(priv, &clock_node, node);
+  }
+  void update(std::string_view value, uint8_t state) {
+    if (!value.empty()) latency_sim::FixedLatencyCopyLocalToShared(priv, data, value.data(), value.size());
+    set_length(value.size());
+    set_flags(state | kDirty);
+  }
+  void initialize(uint8_t idx, std::string_view value) {
+    latency_sim::FixedLatencyMemoryStore(priv, &priv_class_idx, idx);
+    migrated_row.Reset();
+    scc_data.Reset();
+    set_node(nullptr);
+    update(value, 0);
+    unlock();
+  }
 };
 
-struct TwoPLPashaMetadataShared {
-        TwoPLPashaMetadataShared(TwoPLPashaSharedDataSCC *scc_data)
-        {
-                uint64_t scc_data_cxl_offset = 0;
+static_assert(sizeof(TwoPLPashaMetadataLocal) == 32);
+static_assert(offsetof(TwoPLPashaMetadataLocal, value_len) == 4 &&
+              offsetof(TwoPLPashaMetadataLocal, priv_class_idx) == 6 &&
+              offsetof(TwoPLPashaMetadataLocal, flags_and_scc_class) == 7 &&
+              offsetof(TwoPLPashaMetadataLocal, migrated_row) == 8 &&
+              offsetof(TwoPLPashaMetadataLocal, scc_data) == 16 &&
+              offsetof(TwoPLPashaMetadataLocal, clock_node) == 24 &&
+              offsetof(TwoPLPashaMetadataLocal, data) == 32);
 
-                bool ret = cxlalloc_pointer_to_offset(scc_data, &scc_data_cxl_offset);
-                DCHECK(ret == true);
-
-                atomic_word.store(scc_data_cxl_offset << SCC_DATA_OFFSET, std::memory_order_release);
-        }
-
-	void lock()
-	{
-retry:
-		uint64_t v_before_lock = atomic_word.load(std::memory_order_acquire);
-                uint64_t v_after_lock = (v_before_lock | (LATCH_BIT_MASK << LATCH_BIT_OFFSET));
-
-		if ((v_before_lock & (LATCH_BIT_MASK << LATCH_BIT_OFFSET)) == 0) {
-			if (atomic_word.compare_exchange_strong(v_before_lock, v_after_lock)) {
-				return;
-                        } else {
-			        goto retry;
-                        }
-		} else {
-			goto retry;
-		}
-	}
-
-	void unlock()
-	{
-                // nobody can modify this atomic word without acquiring the latch
-                // so it is safe to just do regular store instead compare_and_swap
-                uint64_t v_before_unlock = atomic_word.load(std::memory_order_acquire);
-                uint64_t v_after_unlock = (v_before_unlock & ~(LATCH_BIT_MASK << LATCH_BIT_OFFSET));
-                DCHECK(((v_before_unlock & (LATCH_BIT_MASK << LATCH_BIT_OFFSET)) != 0) == true);
-
-		atomic_word.store(v_after_unlock, std::memory_order_release);
-	}
-
-        TwoPLPashaSharedDataSCC *get_scc_data()
-        {
-                uint64_t scc_data_cxl_offset = atomic_word.load(std::memory_order_acquire) & (SCC_DATA_MASK << SCC_DATA_OFFSET);
-                void *scc_data_ptr = cxlalloc_offset_to_pointer(scc_data_cxl_offset);
-
-                return reinterpret_cast<TwoPLPashaSharedDataSCC *>(scc_data_ptr);
-        }
-
-        // next-key information
-        bool get_next_key_real_bit()
-        {
-                return is_bit_set(is_next_key_real_bit_index);
-        }
-
-        void set_next_key_real_bit()
-        {
-                set_bit(is_next_key_real_bit_index);
-        }
-
-        void clear_next_key_real_bit()
-        {
-                clear_bit(is_next_key_real_bit_index);
-        }
-
-        bool get_prev_key_real_bit()
-        {
-                return is_bit_set(is_prev_key_real_bit_index);
-        }
-
-        void set_prev_key_real_bit()
-        {
-                set_bit(is_prev_key_real_bit_index);
-        }
-
-        void clear_prev_key_real_bit()
-        {
-                clear_bit(is_prev_key_real_bit_index);
-        }
-
-        // Function to set a bit at a given position in the bitmap
-        void set_bit(uint64_t bit_index)
-        {
-                uint64_t orig_atomic_word = atomic_word.load(std::memory_order_acquire);
-                atomic_word.store(orig_atomic_word | (1ull << bit_index), std::memory_order_release);  // Set the specific bit to 1
-        }
-
-        // Function to clear a bit at a given position in the bitmap
-        void clear_bit(uint64_t bit_index)
-        {
-                uint64_t orig_atomic_word = atomic_word.load(std::memory_order_acquire);
-                atomic_word.store(orig_atomic_word & ~(1ull << bit_index), std::memory_order_release);  // Clear the specific bit to 0
-        }
-
-        // Function to check if a bit is set (returns true if set, false if clear)
-        bool is_bit_set(uint64_t bit_index)
-        {
-                return (atomic_word.load(std::memory_order_acquire) & (1ull << bit_index)) != 0;
-        }
-
-        // read lock
-        uint64_t get_reader_count()
-        {
-                return (atomic_word.load(std::memory_order_acquire) >> READ_LOCK_BITS_OFFSET) & READ_LOCK_BITS_MASK;
-        }
-
-        void set_reader_count(uint64_t reader_count)
-        {
-                uint64_t orig_atomic_word = atomic_word.load(std::memory_order_acquire);
-                orig_atomic_word &= ~(READ_LOCK_BITS_MASK << READ_LOCK_BITS_OFFSET);
-                orig_atomic_word += (reader_count << READ_LOCK_BITS_OFFSET);
-                atomic_word.store(orig_atomic_word, std::memory_order_release);
-        }
-
-        void increase_reader_count()
-        {
-                uint64_t orig_atomic_word = atomic_word.load(std::memory_order_acquire);
-                orig_atomic_word += (1ull << READ_LOCK_BITS_OFFSET);
-                atomic_word.store(orig_atomic_word, std::memory_order_release);
-        }
-
-        void decrease_reader_count()
-        {
-                uint64_t orig_atomic_word = atomic_word.load(std::memory_order_acquire);
-                orig_atomic_word -= (1ull << READ_LOCK_BITS_OFFSET);
-                atomic_word.store(orig_atomic_word, std::memory_order_release);
-        }
-
-        uint64_t get_reader_count_max()
-        {
-                return READ_LOCK_BITS_MASK;
-        }
-
-        // write lock
-        bool is_write_locked()
-        {
-                return is_bit_set(WRITE_LOCK_BIT_OFFSET);
-        }
-
-        void set_write_locked()
-        {
-                set_bit(WRITE_LOCK_BIT_OFFSET);
-        }
-
-        void clear_write_locked()
-        {
-                clear_bit(WRITE_LOCK_BIT_OFFSET);
-        }
-
-        bool is_data_modified_since_moved_in()
-        {
-                return is_bit_set(is_data_modified_since_moved_in_bit_index);
-        }
-
-        void set_is_data_modified_since_moved_in()
-        {
-                set_bit(is_data_modified_since_moved_in_bit_index);
-        }
-
-        void clear_is_data_modified_since_moved_in()
-        {
-                clear_bit(is_data_modified_since_moved_in_bit_index);
-        }
-
-        // SCC
-        void clear_all_scc_bits()
-        {
-                uint64_t orig_atomic_word = atomic_word.load(std::memory_order_acquire);
-                atomic_word.store(orig_atomic_word & ~(SCC_BITS_MASK << SCC_BITS_OFFSET), std::memory_order_release);  // Clear the specific bit to 0
-        }
-
-        void set_scc_bit(uint64_t host_id)
-        {
-                set_bit(host_id + SCC_BITS_OFFSET);
-        }
-
-	static constexpr int LATCH_BIT_OFFSET = 63;
-	static constexpr uint64_t LATCH_BIT_MASK = 0x1ull;
-
-        static constexpr int SCC_DATA_OFFSET = 0;
-	static constexpr uint64_t SCC_DATA_MASK = 0x1fffffffffull;
-
-        static constexpr int SCC_BITS_OFFSET = 47;
-	static constexpr uint64_t SCC_BITS_MASK = 0xffffull;
-
-        static constexpr int READ_LOCK_BITS_OFFSET = 42;
-	static constexpr uint64_t READ_LOCK_BITS_MASK = 0x1full;
-
-        static constexpr int WRITE_LOCK_BIT_OFFSET = 41;
-	static constexpr uint64_t WRITE_LOCK_BIT_MASK = 0x1ull;
-
-        static constexpr int is_data_modified_since_moved_in_bit_index = 40;
-
-        static constexpr int scc_bits_base_index = 47;
-        static constexpr int scc_bits_num = 8;
-
-        static constexpr int is_next_key_real_bit_index = 39;
-        static constexpr int is_prev_key_real_bit_index = 38;
-        static constexpr int second_chance_bit_index = 37;
-
-        // bit 63: latch bit
-        // bit 62 - 47: software cache-coherence metadata
-        // bit 46 - 42: read lock bits
-        // bit 41 - 41: write lock bit
-        // bit 40 - 40: is_data_modified_since_moved_in
-        // bit 39 - 38: is_next_key_real, is_prev_key_real
-        // bit 37 - 37: second chance bit
-        // bit 36 - 0: scc_data - enough for referencing 128 GB shared CXL memory
-        std::atomic<uint64_t> atomic_word{ 0 };
+#ifndef NDEBUG
+struct TigonDebugHooks {
+  using Hook = void (*)(TwoPLPashaMetadataShared *);
+  inline static std::atomic<Hook> after_invalidate{}, before_remove{}, after_insert{},
+                                  fast_reader{}, scan_inspect{};
+  inline static std::atomic<bool> fail_migration{}, fail_growth{};
+  static void run(const std::atomic<Hook> &hook, TwoPLPashaMetadataShared *row) {
+    if (auto fn = hook.load(std::memory_order_acquire)) fn(row);
+  }
 };
+#endif
 
-uint64_t TwoPLPashaMetadataLocalInit(bool is_tuple_valid);
-
+template <size_t N>
 class TwoPLPashaHelper {
-    public:
-	using MetaDataType = std::atomic<uint64_t>;
+  using Local = TwoPLPashaMetadataLocal;
+  using Shared = TwoPLPashaMetadataShared;
+  using Key = FixedBytesKey<N>;
+  using Entry = typename TableBTreeOLC<N>::ScanEntry;
+  using LocalValue = BTreeOLCValue<priv>;
+  using SharedValue = BTreeOLCValue<hw>;
+  using Kind = CXL_EBR::Kind;
+  static constexpr auto local_pool = MemoryPool::kOwnerPrivateSwcc;
+  static constexpr auto shared_pool = MemoryPool::kSwcc;
+  static constexpr auto meta_pool = MemoryPool::kHwcc;
+  static constexpr auto relaxed = std::memory_order_relaxed;
 
-        TwoPLPashaHelper(std::size_t coordinator_id, Context context, std::vector<std::vector<CXLTableBase *> > &cxl_tbl_vecs)
-                : coordinator_id(coordinator_id)
-                , context(context)
-                , cxl_tbl_vecs(cxl_tbl_vecs)
-        {
+  struct LockedRows {
+    Local *prev, *cur, *next;
+    LockedRows(Local *p, Local *c, Local *n) : prev(p), cur(c), next(n) {
+      if (prev) prev->lock();
+      cur->lock();
+      if (next) next->lock();
+    }
+    LockedRows(const LockedRows &) = delete;
+    ~LockedRows() {
+      if (next) next->unlock();
+      cur->unlock();
+      if (prev) prev->unlock();
+    }
+  };
+
+  class Slot {
+    CXLMemory &memory_;
+    MemoryPool domain_;
+    size_t size_;
+    void *ptr_;
+
+   public:
+    Slot(CXLMemory &m, MemoryPool pool, size_t bytes)
+        : memory_(m), domain_(pool), size_(bytes), ptr_(bytes ? m.TryAllocate(pool, bytes) : nullptr) {}
+    Slot(const Slot &) = delete;
+    ~Slot() { if (ptr_) memory_.Free(domain_, ptr_, size_); }
+    void *get() const { return ptr_; }
+    void publish() { ptr_ = nullptr; }
+  };
+
+ public:
+  TwoPLPashaHelper(CXLMemory &m, CXL_EBR &e, bool optimize = true)
+      : memory(m), ebr(e), table(m, e), shared(m, e), scc(m.config.node_id),
+        clock(m, CXLTableBTreeOLC<N>::BTreeLeaf::maxEntries), optimize_(optimize) {}
+
+  CXLMemory &memory;
+  CXL_EBR &ebr;
+  TableBTreeOLC<N> table;
+  CXLTableBTreeOLC<N> shared;
+  TwoPLPashaSCCWriteThrough scc;
+  PolicyClock clock;
+  std::atomic<uint64_t> priv_local_read_hits{0}, shared_fast_read_hits{0}, move_out_count{0};
+
+  Local *resolve(LocalValue v) const {
+    return memory.resolve<Local>(local_pool, v.offset(), sizeof(Local));
+  }
+  Shared *resolve(SharedValue v) const {
+    return memory.resolve<Shared>(meta_pool, v.offset(), sizeof(Shared));
+  }
+
+  void Recover() {
+    table.for_each_live([&](auto key, LocalValue v) {
+      auto *l = resolve(v);
+      const auto flags = l->flags();
+      CX_CHECK(l->index() <= 11 && !(flags & Local::kDetached) && l->length() <= l->data_capacity());
+      memory.ReserveRecoveredSlot(local_pool, l->slot_bytes(), l);
+      if (flags & Local::kHasData) {
+        CX_CHECK((flags >> 4) <= 11 && l->scc_capacity() >= l->data_capacity());
+        memory.ReserveRecoveredSlot(shared_pool, l->scc_capacity(), l->scc_data.get(memory.base()));
+      }
+      if (flags & Local::kMigrated) {
+        auto *s = l->migrated_row.get(memory.base());
+        memory.ReserveRecoveredSlot(meta_pool, sizeof(Shared), s);
+        CX_CHECK((flags & Local::kHasData) && (s->load() & Shared::kValid) &&
+                 (s->load() & Shared::kOffset) == l->scc_data.LoadOffset() &&
+                 s->length() <= l->data_capacity());
+        clock.TrackRecovered(l, s, key);
+      } else {
+        l->set_node(nullptr);
+      }
+    });
+  }
+
+  RowAccessStatus remote_read(Shared *s, std::string *out) {
+    uint64_t word;
+    for (;;) {
+      auto lr = s->locks();
+      if (lr & Shared::kWriteLockMask) {
+        if (!(s->load() & Shared::kValid)) return RowAccessStatus::kRetry;
+      } else if ((lr & Shared::kReaders) != Shared::kReaders &&
+                 s->cas(lr, lr + Shared::kReaderUnit, std::memory_order_acquire)) {
+        word = s->load();
+        if ((word & Shared::kValid) && (word & scc.self_bit)) {
+          shared_fast_read_hits.fetch_add(1, relaxed);
+#ifndef NDEBUG
+          TigonDebugHooks::run(TigonDebugHooks::fast_reader, s);
+#endif
+          break;
         }
-
-	uint64_t read(const std::tuple<MetaDataType *, void *> &row, void *dest, std::size_t size, std::atomic<uint64_t> &local_cxl_access)
-	{
-                MetaDataType &meta = *std::get<0>(row);
-                TwoPLPashaMetadataLocal *lmeta = reinterpret_cast<TwoPLPashaMetadataLocal *>(meta.load());
-                uint64_t tid_ = 0;
-
-                lmeta->lock();
-                DCHECK(lmeta->is_valid == true);
-                if (lmeta->is_migrated == false) {
-		        void *src = std::get<1>(row);
-		        std::memcpy(dest, src, size);
-                        tid_ = lmeta->tid;
-                } else {
-                        // statistics
-                        local_cxl_access.fetch_add(1);
-
-                        TwoPLPashaMetadataShared *smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(lmeta->migrated_row);
-                        TwoPLPashaSharedDataSCC *scc_data = smeta->get_scc_data();
-
-                        void *src = scc_data->data;
-                        smeta->lock();
-                        scc_manager->prepare_read(nullptr, coordinator_id, scc_data, sizeof(TwoPLPashaSharedDataSCC) + size);
-                        DCHECK(scc_data->get_flag(TwoPLPashaSharedDataSCC::valid_flag_index) == true);
-                        scc_manager->do_read(nullptr, coordinator_id, dest, src, size);
-                        tid_ = scc_data->tid;
-                        smeta->unlock();
-                }
-                lmeta->unlock();
-
-		return remove_lock_bit(tid_);
-	}
-
-        uint64_t remote_read(char *row, void *dest, std::size_t size)
-	{
-                // unused
-		CHECK(0);
-	}
-
-        void update(const std::tuple<MetaDataType *, void *> &row, const void *value, std::size_t value_size)
-	{
-		MetaDataType &meta = *std::get<0>(row);
-                TwoPLPashaMetadataLocal *lmeta = reinterpret_cast<TwoPLPashaMetadataLocal *>(meta.load());
-
-		lmeta->lock();
-                DCHECK(lmeta->is_valid == true);
-                if (lmeta->is_migrated == false) {
-                        void *data_ptr = std::get<1>(row);
-                        std::memcpy(data_ptr, value, value_size);
-                        lmeta->is_data_modified_since_moved_out = true;
-                } else {
-                        TwoPLPashaMetadataShared *smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(lmeta->migrated_row);
-                        TwoPLPashaSharedDataSCC *scc_data = smeta->get_scc_data();
-                        void *data_ptr = scc_data->data;
-
-                        smeta->lock();
-                        DCHECK(scc_data->get_flag(TwoPLPashaSharedDataSCC::valid_flag_index) == true);
-                        scc_manager->do_write(nullptr, coordinator_id, data_ptr, value, value_size);
-                        smeta->set_is_data_modified_since_moved_in();
-                        smeta->unlock();
-                }
-		lmeta->unlock();
-	}
-
-        void remote_update(char *row, const void *value, std::size_t value_size)
-	{
-		TwoPLPashaMetadataShared *smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(row);
-                TwoPLPashaSharedDataSCC *scc_data = smeta->get_scc_data();
-                void *data_ptr = scc_data->data;
-
-		smeta->lock();
-                DCHECK(scc_data->get_flag(TwoPLPashaSharedDataSCC::valid_flag_index) == true);
-                scc_manager->do_write(nullptr, coordinator_id, data_ptr, value, value_size);
-                smeta->set_is_data_modified_since_moved_in();
-                smeta->unlock();
-	}
-
-	/**
-	 * [write lock bit (1) |  read lock bit (9) -- 512 - 1 locks | seq id  (54) ]
-	 *
-	 */
-
-	static bool is_read_locked(uint64_t value)
-	{
-		return value & (READ_LOCK_BIT_MASK << READ_LOCK_BIT_OFFSET);
-	}
-
-	static bool is_write_locked(uint64_t value)
-	{
-		return value & (WRITE_LOCK_BIT_MASK << WRITE_LOCK_BIT_OFFSET);
-	}
-
-	static uint64_t read_lock_num(uint64_t value)
-	{
-		return (value >> READ_LOCK_BIT_OFFSET) & READ_LOCK_BIT_MASK;
-	}
-
-        void set_read_lock_num(uint64_t &value, uint64_t reader_count)
-        {
-                value &= ~(READ_LOCK_BIT_MASK << READ_LOCK_BIT_OFFSET);
-                value += (reader_count << READ_LOCK_BIT_OFFSET);
+        s->add(-Shared::kReaderUnit, std::memory_order_release);
+        if (!(word & Shared::kValid)) return RowAccessStatus::kRetry;
+        word = s->lock();
+        if (!(word & Shared::kValid)) {
+          s->unlock(word);
+          return RowAccessStatus::kRetry;
         }
-
-        static uint64_t read_lock_max()
-	{
-		return READ_LOCK_BIT_MASK;
-	}
-
-        void set_write_lock_bit(uint64_t &value)
-        {
-                value |= (WRITE_LOCK_BIT_MASK << WRITE_LOCK_BIT_OFFSET);
+        if (!(word & scc.self_bit)) {
+          word = scc.prepare_read(word, payload(word), s->length());
+          s->publish_locked(word);
         }
+        s->add(Shared::kReaderUnit, std::memory_order_acquire);
+        s->unlock(word);
+        break;
+      }
+      _mm_pause();
+    }
+    struct Reader {
+      Shared *row;
+      ~Reader() {
+        row->touch();
+        row->add(-Shared::kReaderUnit, std::memory_order_release);
+      }
+    } reader{s};
+    scc.do_read(payload(word), s->length(), out);
+    return RowAccessStatus::kOk;
+  }
 
-        void clear_write_lock_bit(uint64_t &value)
-        {
-                value &= ~(WRITE_LOCK_BIT_MASK << WRITE_LOCK_BIT_OFFSET);
+  RowAccessStatus read(Local *l, std::string *out, bool prism_fallback = false) {
+    std::unique_lock lock(*l);
+    auto state = l->flags();
+    if (state & Local::kDetached) return RowAccessStatus::kRetry;
+    if (state & Local::kMigrated) {
+      if (prism_fallback) return RowAccessStatus::kRetry;
+      auto *shared_row = l->migrated_row.get(memory.base());
+      lock.unlock();
+      return remote_read(shared_row, out);
+    }
+    if (out) {
+      latency_sim::FixedLatencySharedReadView view(priv, l->data, l->length());
+      out->assign(view.sv());
+    }
+    priv_local_read_hits.fetch_add(1, relaxed);
+    return RowAccessStatus::kOk;
+  }
+
+  RowAccessStatus local_get(std::string_view key, std::string *out, bool prism_fallback = false) {
+    EbrGuard guard(ebr);
+    LocalValue v;
+    if (!table.lookup(key, v)) return RowAccessStatus::kNotFound;
+    return read(resolve(v), out, prism_fallback);
+  }
+
+  PutStatus remote_update(Shared *s, std::string_view value, bool owner = false,
+                          void *replacement = nullptr) {
+    auto word = s->lock();
+    if (!(word & Shared::kValid)) {
+      s->unlock(word);
+      return PutStatus::kRetry;
+    }
+    if (!owner && value.size() > s->length()) {
+      s->unlock(word);
+      return PutStatus::kNeedOwnerGrowth;
+    }
+    s->write_lock();
+    auto *data = replacement ? replacement : payload(word);
+    scc.do_write(data, value);
+    s->set_length(value.size());
+    word = scc.finish_write(word, data, value.size());
+    if (replacement)
+      word = (word & ~Shared::kOffset) | memory.pointer_to_offset(shared_pool, replacement);
+    s->write_lock_release(word | Shared::kModified);
+    return PutStatus::kOk;
+  }
+
+  PutStatus upsert(const Key &key, std::string_view value, bool prism_fallback = false) {
+    for (;;) {
+      EbrGuard guard(ebr);
+      LocalValue v;
+      if (!table.lookup(key.view(), v)) {
+        auto result = insert_and_update_next_key_info(key, value);
+        if (result == InsertResult::kInserted) return PutStatus::kOk;
+        if (result == InsertResult::kOutOfMemory) return PutStatus::kOutOfMemory;
+        continue;
+      }
+      auto *l = resolve(v);
+      {
+        std::lock_guard lock(*l);
+        auto flags = l->flags();
+        if (flags & Local::kDetached) continue;
+        if (prism_fallback && (flags & Local::kMigrated)) return PutStatus::kRetry;
+        if (value.size() <= l->data_capacity()) return update(l, flags, value);
+      }
+      auto status = grow(key.view(), value, prism_fallback);
+      if (status != PutStatus::kRetry || prism_fallback) return status;
+      _mm_pause();
+    }
+  }
+
+  MigrationStatus move_row_in(std::string_view key) {
+    for (unsigned attempt = 0; ; ++attempt) {
+      MigrationStatus result = MigrationStatus::kNotFound;
+      bool inserted = false;
+      {
+        EbrGuard guard(ebr);
+        std::lock_guard lock(clock.tracker);
+        table.lookup_with_adjacent(key, [&](auto *p, const Entry &cur, auto *n) {
+          LockedRows rows(local(p), resolve(cur.value), local(n));
+          if (rows.cur->flags() & Local::kMigrated) {
+            rows.cur->migrated_row.get(memory.base())->touch();
+            result = MigrationStatus::kOk;
+          } else {
+            result = move_from_btree_to_shared_region(cur.key, rows);
+            inserted = result == MigrationStatus::kOk;
+          }
+          return true;
+        });
+      }
+      if (inserted && clock.pressure()) move_row_out(1);
+      if (result != MigrationStatus::kHwccFull || attempt >= 2) return result;
+      ebr.SealAndTryReclaim();
+      if (!attempt) {
+        memory.allocator.DrainAllCaches();
+      } else {
+        const auto evicted = move_row_out(128);
+        ebr.SealAndTryReclaim();
+        if (evicted < 128 || memory.AllocatorFreeHwcc() < memory.HwccGlobalLowWatermark()) {
+          for (uint32_t i = 0; i < memory.config.node_count; ++i)
+            if (i != memory.config.node_id) memory.HintMoveout(i);
         }
-
-	uint64_t read_lock(std::atomic<uint64_t> &meta, void* data_ptr, uint64_t size, bool &success)
-	{
-                TwoPLPashaMetadataLocal *lmeta = reinterpret_cast<TwoPLPashaMetadataLocal *>(meta.load());
-                uint64_t old_value = 0, new_value = 0;
-                uint64_t tid = 0;
-
-                lmeta->lock();
-                if (lmeta->is_migrated == false) {
-                        if (lmeta->is_valid == false) {
-                                success = false;
-                                goto out_unlock_lmeta;
-                        }
-
-                        old_value = lmeta->tid;
-                        tid = remove_lock_bit(old_value);
-
-                        // can we get the lock?
-                        if (is_write_locked(old_value) || read_lock_num(old_value) == read_lock_max()) {
-                                success = false;
-                                goto out_unlock_lmeta;
-                        }
-
-                        // OK, we can get the lock
-                        new_value = old_value + (1ull << READ_LOCK_BIT_OFFSET);
-                        lmeta->tid = new_value;
-                        success = true;
-                } else {
-                        TwoPLPashaMetadataShared *smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(lmeta->migrated_row);
-                        TwoPLPashaSharedDataSCC *scc_data = smeta->get_scc_data();
-
-                        smeta->lock();
-
-                        // SCC prepare read
-                        scc_manager->prepare_read(smeta, coordinator_id, scc_data, sizeof(TwoPLPashaSharedDataSCC) + size);
-
-                        if (smeta->is_data_modified_since_moved_in() == true) {
-                                if (scc_data->get_flag(TwoPLPashaSharedDataSCC::valid_flag_index) == false) {
-                                        smeta->unlock();
-                                        success = false;
-                                        goto out_unlock_lmeta;
-                                }
-
-                                old_value = scc_data->tid;
-                                tid = remove_lock_bit(old_value);
-
-                                // we update our local cache
-                                lmeta->is_valid = scc_data->get_flag(TwoPLPashaSharedDataSCC::valid_flag_index);
-                                lmeta->tid = scc_data->tid;
-                                scc_manager->do_read(nullptr, coordinator_id, data_ptr, scc_data->data, size);
-
-                                // unset the flag
-                                smeta->clear_is_data_modified_since_moved_in();
-                        } else {
-                                if (lmeta->is_valid == false) {
-                                        smeta->unlock();
-                                        success = false;
-                                        goto out_unlock_lmeta;
-                                }
-
-                                old_value = lmeta->tid;
-                                tid = remove_lock_bit(old_value);
-                        }
-
-                        // can we get the lock?
-                        if (smeta->is_write_locked() || smeta->get_reader_count() == smeta->get_reader_count_max()) {
-                                success = false;
-                                smeta->unlock();
-                                goto out_unlock_lmeta;
-                        }
-
-                        // OK, we can get the lock
-                        smeta->increase_reader_count();
-                        success = true;
-
-                        smeta->unlock();
-                }
-
-out_unlock_lmeta:
-                lmeta->unlock();
-		return tid;
-	}
-
-        uint64_t take_read_lock_and_read(const std::tuple<MetaDataType *, void *> &row, void *dest, std::size_t size, bool &success, std::atomic<uint64_t> &local_cxl_access)
-	{
-                MetaDataType &meta = *std::get<0>(row);
-                TwoPLPashaMetadataLocal *lmeta = reinterpret_cast<TwoPLPashaMetadataLocal *>(meta.load());
-                uint64_t old_value = 0, new_value = 0;
-                uint64_t tid = 0;
-
-                lmeta->lock();
-                if (lmeta->is_migrated == false) {
-                        void *src = std::get<1>(row);
-
-                        if (lmeta->is_valid == false) {
-                                success = false;
-                                goto out_unlock_lmeta;
-                        }
-
-                        old_value = lmeta->tid;
-                        tid = remove_lock_bit(old_value);
-
-                        // can we get the lock?
-                        if (is_write_locked(old_value) || read_lock_num(old_value) == read_lock_max()) {
-                                success = false;
-                                goto out_unlock_lmeta;
-                        }
-
-                        // OK, we can get the lock
-                        new_value = old_value + (1ull << READ_LOCK_BIT_OFFSET);
-                        lmeta->tid = new_value;
-                        success = true;
-
-                        // read the data
-                        std::memcpy(dest, src, size);
-                } else {
-                        TwoPLPashaMetadataShared *smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(lmeta->migrated_row);
-                        TwoPLPashaSharedDataSCC *scc_data = smeta->get_scc_data();
-                        void *src = nullptr;
-
-                        smeta->lock();
-
-                        // SCC prepare read
-                        scc_manager->prepare_read(smeta, coordinator_id, scc_data, sizeof(TwoPLPashaSharedDataSCC) + size);
-
-                        if (smeta->is_data_modified_since_moved_in() == true) {
-                                // statistics
-                                local_cxl_access.fetch_add(1);
-
-                                if (scc_data->get_flag(TwoPLPashaSharedDataSCC::valid_flag_index) == false) {
-                                        smeta->unlock();
-                                        success = false;
-                                        goto out_unlock_lmeta;
-                                }
-
-                                old_value = scc_data->tid;
-                                tid = remove_lock_bit(old_value);
-
-                                // we update our local cache
-                                lmeta->is_valid = scc_data->get_flag(TwoPLPashaSharedDataSCC::valid_flag_index);
-                                lmeta->tid = scc_data->tid;
-                                scc_manager->do_read(nullptr, coordinator_id, std::get<1>(row), scc_data->data, size);
-
-                                // unset the flag
-                                smeta->clear_is_data_modified_since_moved_in();
-
-                                src = std::get<1>(row);
-                        } else {
-                                if (lmeta->is_valid == false) {
-                                        smeta->unlock();
-                                        success = false;
-                                        goto out_unlock_lmeta;
-                                }
-
-                                old_value = lmeta->tid;
-                                tid = remove_lock_bit(old_value);
-
-                                src = std::get<1>(row);
-                        }
-
-                        // can we get the lock?
-                        if (smeta->is_write_locked() || smeta->get_reader_count() == smeta->get_reader_count_max()) {
-                                success = false;
-                                smeta->unlock();
-                                goto out_unlock_lmeta;
-                        }
-
-                        // OK, we can get the lock
-                        smeta->increase_reader_count();
-                        success = true;
-
-                        // read the data from the local copy
-                        memcpy(dest, src, size);
-
-                        smeta->unlock();
-                }
-
-out_unlock_lmeta:
-                lmeta->unlock();
-		return tid;
-	}
-
-        uint64_t remote_take_read_lock_and_read(char *row, void *dest, std::size_t size, bool inc_ref_cnt, bool &success)
-	{
-		TwoPLPashaMetadataShared *smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(row);
-                TwoPLPashaSharedDataSCC *scc_data = smeta->get_scc_data();
-                void *src = scc_data->data;
-                uint64_t old_value = 0, new_value = 0;
-                uint64_t tid = 0;
-
-		smeta->lock();
-
-                // SCC prepare read
-                scc_manager->prepare_read(smeta, coordinator_id, scc_data, sizeof(TwoPLPashaSharedDataSCC) + size);
-
-                if (scc_data->get_flag(TwoPLPashaSharedDataSCC::valid_flag_index) == false) {
-                        success = false;
-                        smeta->unlock();
-                        return remove_lock_bit(old_value);
-                }
-
-                old_value = scc_data->tid;
-                tid = remove_lock_bit(old_value);
-
-                // can we get the lock?
-                if (smeta->is_write_locked() || smeta->get_reader_count() == smeta->get_reader_count_max()) {
-                        success = false;
-                        smeta->unlock();
-                        return tid;
-                }
-
-                // OK, we can get the lock
-                smeta->increase_reader_count();
-                success = true;
-
-                // read the data
-                scc_manager->do_read(nullptr, coordinator_id, dest, src, size);
-
-                // increase reference counting only if we get the lock
-                if (inc_ref_cnt == true) {
-                        scc_data->ref_cnt++;
-                }
-
-                smeta->unlock();
-
-		return tid;
-	}
-
-        uint64_t remote_read_lock_and_inc_ref_cnt(char *row, uint64_t size, bool &success)
-	{
-		TwoPLPashaMetadataShared *smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(row);
-                TwoPLPashaSharedDataSCC *scc_data = smeta->get_scc_data();
-                uint64_t old_value = 0, new_value = 0;
-                uint64_t tid = 0;
-
-		smeta->lock();
-
-                // SCC prepare read
-                scc_manager->prepare_read(smeta, coordinator_id, scc_data, sizeof(TwoPLPashaSharedDataSCC) + size);
-
-                if (scc_data->get_flag(TwoPLPashaSharedDataSCC::valid_flag_index) == false) {
-                        success = false;
-                        smeta->unlock();
-                        return remove_lock_bit(old_value);
-                }
-
-                old_value = scc_data->tid;
-                tid = remove_lock_bit(old_value);
-
-                // can we get the lock?
-                if (smeta->is_write_locked() || smeta->get_reader_count() == smeta->get_reader_count_max()) {
-                        success = false;
-                        smeta->unlock();
-                        return tid;
-                }
-
-                // OK, we can get the lock
-                smeta->increase_reader_count();
-                success = true;
-
-                // increase reference counting only if we get the lock
-                scc_data->ref_cnt++;
-
-                smeta->unlock();
-
-		return tid;
-	}
-
-	uint64_t write_lock(std::atomic<uint64_t> &meta, void* data_ptr, uint64_t size, bool &success)
-	{
-                TwoPLPashaMetadataLocal *lmeta = reinterpret_cast<TwoPLPashaMetadataLocal *>(meta.load());
-                uint64_t old_value = 0, new_value = 0;
-                uint64_t tid = 0;
-
-                lmeta->lock();
-                if (lmeta->is_migrated == false) {
-                        if (lmeta->is_valid == false) {
-                                success = false;
-                                goto out_unlock_lmeta;
-                        }
-
-                        old_value = lmeta->tid;
-                        tid = remove_lock_bit(old_value);
-
-                        // can we get the lock?
-                        if (is_read_locked(old_value) || is_write_locked(old_value)) {
-                                success = false;
-                                goto out_unlock_lmeta;
-                        }
-
-                        // OK, we can get the lock
-                        new_value = old_value + (WRITE_LOCK_BIT_MASK << WRITE_LOCK_BIT_OFFSET);
-                        lmeta->tid = new_value;
-                        success = true;
-                } else {
-                        TwoPLPashaMetadataShared *smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(lmeta->migrated_row);
-                        TwoPLPashaSharedDataSCC *scc_data = smeta->get_scc_data();
-
-                        smeta->lock();
-
-                        // SCC prepare read
-                        scc_manager->prepare_read(smeta, coordinator_id, scc_data, sizeof(TwoPLPashaSharedDataSCC) + size);
-
-                        if (smeta->is_data_modified_since_moved_in() == true) {
-                                if (scc_data->get_flag(TwoPLPashaSharedDataSCC::valid_flag_index) == false) {
-                                        smeta->unlock();
-                                        success = false;
-                                        goto out_unlock_lmeta;
-                                }
-
-                                old_value = scc_data->tid;
-                                tid = remove_lock_bit(old_value);
-
-                                // we update our local cache
-                                lmeta->is_valid = scc_data->get_flag(TwoPLPashaSharedDataSCC::valid_flag_index);
-                                lmeta->tid = scc_data->tid;
-                                scc_manager->do_read(nullptr, coordinator_id, data_ptr, scc_data->data, size);
-
-                                // unset the flag
-                                smeta->clear_is_data_modified_since_moved_in();
-                        } else {
-                                if (lmeta->is_valid == false) {
-                                        smeta->unlock();
-                                        success = false;
-                                        goto out_unlock_lmeta;
-                                }
-
-                                old_value = lmeta->tid;
-                                tid = remove_lock_bit(old_value);
-                        }
-
-                        // can we get the lock?
-                        if (smeta->get_reader_count() > 0 || smeta->is_write_locked()) {
-                                success = false;
-                                smeta->unlock();
-                                goto out_unlock_lmeta;
-                        }
-
-                        // OK, we can get the lock
-                        smeta->set_write_locked();
-                        success = true;
-
-                        smeta->unlock();
-                }
-
-out_unlock_lmeta:
-                lmeta->unlock();
-		return tid;
-	}
-
-        uint64_t take_write_lock_and_read(const std::tuple<MetaDataType *, void *> &row, void *dest, std::size_t size, bool &success, std::atomic<uint64_t> &local_cxl_access)
-	{
-                MetaDataType &meta = *std::get<0>(row);
-                TwoPLPashaMetadataLocal *lmeta = reinterpret_cast<TwoPLPashaMetadataLocal *>(meta.load());
-                uint64_t old_value = 0, new_value = 0;
-                uint64_t tid = 0;
-
-                lmeta->lock();
-                if (lmeta->is_migrated == false) {
-                        void *src = std::get<1>(row);
-
-                        if (lmeta->is_valid == false) {
-                                success = false;
-                                goto out_unlock_lmeta;
-                        }
-
-                        old_value = lmeta->tid;
-                        tid = remove_lock_bit(old_value);
-
-                        // can we get the lock?
-                        if (is_read_locked(old_value) || is_write_locked(old_value)) {
-                                success = false;
-                                goto out_unlock_lmeta;
-                        }
-
-                        // OK, we can get the lock
-                        new_value = old_value + (WRITE_LOCK_BIT_MASK << WRITE_LOCK_BIT_OFFSET);
-                        lmeta->tid = new_value;
-                        success = true;
-
-                        // read the data
-                        std::memcpy(dest, src, size);
-                } else {
-                        TwoPLPashaMetadataShared *smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(lmeta->migrated_row);
-                        TwoPLPashaSharedDataSCC *scc_data = smeta->get_scc_data();
-                        void *src = nullptr;
-
-                        smeta->lock();
-
-                        // SCC prepare read
-                        scc_manager->prepare_read(smeta, coordinator_id, scc_data, sizeof(TwoPLPashaSharedDataSCC) + size);
-
-                        if (smeta->is_data_modified_since_moved_in() == true) {
-                                // statistics
-                                local_cxl_access.fetch_add(1);
-
-                                if (scc_data->get_flag(TwoPLPashaSharedDataSCC::valid_flag_index) == false) {
-                                        smeta->unlock();
-                                        success = false;
-                                        goto out_unlock_lmeta;
-                                }
-
-                                old_value = scc_data->tid;
-                                tid = remove_lock_bit(old_value);
-
-                                // we update our local cache
-                                lmeta->is_valid = scc_data->get_flag(TwoPLPashaSharedDataSCC::valid_flag_index);
-                                lmeta->tid = scc_data->tid;
-                                scc_manager->do_read(nullptr, coordinator_id, std::get<1>(row), scc_data->data, size);
-
-                                // unset the flag
-                                smeta->clear_is_data_modified_since_moved_in();
-
-                                src = std::get<1>(row);
-                        } else {
-                                if (lmeta->is_valid == false) {
-                                        smeta->unlock();
-                                        success = false;
-                                        goto out_unlock_lmeta;
-                                }
-
-                                old_value = lmeta->tid;
-                                tid = remove_lock_bit(old_value);
-
-                                src = std::get<1>(row);
-                        }
-
-                        // can we get the lock?
-                        if (smeta->get_reader_count() > 0 || smeta->is_write_locked()) {
-                                success = false;
-                                smeta->unlock();
-                                goto out_unlock_lmeta;
-                        }
-
-                        // OK, we can get the lock
-                        smeta->set_write_locked();
-                        success = true;
-
-                        // read the data from the local copy
-                        memcpy(dest, src, size);
-
-                        smeta->unlock();
-                }
-
-out_unlock_lmeta:
-                lmeta->unlock();
-		return tid;
-	}
-
-        uint64_t remote_take_write_lock_and_read(char *row, void *dest, std::size_t size, bool inc_ref_cnt, bool &success)
-	{
-		TwoPLPashaMetadataShared *smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(row);
-                TwoPLPashaSharedDataSCC *scc_data = smeta->get_scc_data();
-                void *src = scc_data->data;
-                uint64_t old_value = 0, new_value = 0;
-                uint64_t tid = 0;
-
-		smeta->lock();
-
-                // SCC prepare read
-                scc_manager->prepare_read(smeta, coordinator_id, scc_data, sizeof(TwoPLPashaSharedDataSCC) + size);
-
-                if (scc_data->get_flag(TwoPLPashaSharedDataSCC::valid_flag_index) == false) {
-                        success = false;
-                        smeta->unlock();
-                        return remove_lock_bit(old_value);
-                }
-
-                old_value = scc_data->tid;
-                tid = remove_lock_bit(old_value);
-
-                // can we get the lock?
-                if (smeta->get_reader_count() > 0 || smeta->is_write_locked()) {
-                        success = false;
-                        smeta->unlock();
-                        return tid;
-                }
-
-                // OK, we can get the lock
-                smeta->set_write_locked();
-                success = true;
-
-                // read the data
-                scc_manager->do_read(nullptr, coordinator_id, dest, src, size);
-
-                // increase reference counting only if we get the lock
-                if (inc_ref_cnt == true) {
-                        scc_data->ref_cnt++;
-                }
-
-                smeta->unlock();
-
-		return tid;
-	}
-
-        uint64_t remote_write_lock_and_inc_ref_cnt(char *row, uint64_t size, bool &success)
-	{
-		TwoPLPashaMetadataShared *smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(row);
-                TwoPLPashaSharedDataSCC *scc_data = smeta->get_scc_data();
-                uint64_t old_value = 0, new_value = 0;
-                uint64_t tid = 0;
-
-		smeta->lock();
-
-                // SCC prepare read
-                scc_manager->prepare_read(smeta, coordinator_id, scc_data, sizeof(TwoPLPashaSharedDataSCC) + size);
-
-                if (scc_data->get_flag(TwoPLPashaSharedDataSCC::valid_flag_index) == false) {
-                        success = false;
-                        smeta->unlock();
-                        return tid;
-                }
-
-                old_value = scc_data->tid;
-                tid = remove_lock_bit(old_value);
-
-                // can we get the lock?
-                if (smeta->get_reader_count() > 0 || smeta->is_write_locked()) {
-                        success = false;
-                        smeta->unlock();
-                        return tid;
-                }
-
-                // OK, we can get the lock
-                smeta->set_write_locked();
-                success = true;
-
-                // increase reference counting only if we get the lock
-                scc_data->ref_cnt++;
-
-                smeta->unlock();
-
-		return tid;
-	}
-
-	static void read_lock_release(std::atomic<uint64_t> &meta)
-	{
-                TwoPLPashaMetadataLocal *lmeta = reinterpret_cast<TwoPLPashaMetadataLocal *>(meta.load());
-                uint64_t old_value = 0, new_value = 0;
-
-                lmeta->lock();
-                if (lmeta->is_migrated == false) {
-                        DCHECK(lmeta->is_valid == true);
-                        old_value = lmeta->tid;
-			DCHECK(is_read_locked(old_value));
-			DCHECK(!is_write_locked(old_value));
-			new_value = old_value - (1ull << READ_LOCK_BIT_OFFSET);
-                        lmeta->tid = new_value;
-                } else {
-                        TwoPLPashaMetadataShared *smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(lmeta->migrated_row);
-
-                        smeta->lock();
-			DCHECK(smeta->get_reader_count() > 0);
-			DCHECK(smeta->is_write_locked() == false);
-			smeta->decrease_reader_count();
-                        smeta->unlock();
-                }
-                lmeta->unlock();
-	}
-
-        static void remote_read_lock_release(char *row)
-	{
-		TwoPLPashaMetadataShared *smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(row);
-                TwoPLPashaSharedDataSCC *scc_data = smeta->get_scc_data();
-                uint64_t old_value = 0, new_value = 0;
-
-		smeta->lock();
-                DCHECK(smeta->get_reader_count() > 0);
-                DCHECK(smeta->is_write_locked() == false);
-                smeta->decrease_reader_count();
-
-                smeta->unlock();
-	}
-
-	static void write_lock_release(std::atomic<uint64_t> &meta)
-	{
-                TwoPLPashaMetadataLocal *lmeta = reinterpret_cast<TwoPLPashaMetadataLocal *>(meta.load());
-                uint64_t old_value = 0, new_value = 0;
-
-                lmeta->lock();
-                if (lmeta->is_migrated == false) {
-                        DCHECK(lmeta->is_valid == true);
-                        old_value = lmeta->tid;
-                        DCHECK(!is_read_locked(old_value));
-                        DCHECK(is_write_locked(old_value));
-                        new_value = old_value - (1ull << WRITE_LOCK_BIT_OFFSET);
-                        lmeta->tid = new_value;
-                } else {
-                        TwoPLPashaMetadataShared *smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(lmeta->migrated_row);
-
-                        smeta->lock();
-                        DCHECK(smeta->get_reader_count() == 0);
-                        DCHECK(smeta->is_write_locked() == true);
-                        smeta->clear_write_locked();
-                        smeta->unlock();
-                }
-                lmeta->unlock();
-	}
-
-        static void remote_write_lock_release(char *row)
-	{
-		TwoPLPashaMetadataShared *smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(row);
-                TwoPLPashaSharedDataSCC *scc_data = smeta->get_scc_data();
-                uint64_t old_value = 0, new_value = 0;
-
-		smeta->lock();
-                DCHECK(smeta->get_reader_count() == 0);
-                DCHECK(smeta->is_write_locked() == true);
-                smeta->clear_write_locked();
-                smeta->unlock();
-	}
-
-	void write_lock_release(std::atomic<uint64_t> &meta, uint64_t size, uint64_t new_value)
-	{
-                TwoPLPashaMetadataLocal *lmeta = reinterpret_cast<TwoPLPashaMetadataLocal *>(meta.load());
-                uint64_t old_value = 0;
-
-                lmeta->lock();
-                if (lmeta->is_migrated == false) {
-                        DCHECK(lmeta->is_valid == true);
-                        old_value = lmeta->tid;
-                        DCHECK(!is_read_locked(old_value));
-                        DCHECK(is_write_locked(old_value));
-                        DCHECK(!is_read_locked(new_value));
-                        DCHECK(!is_write_locked(new_value));
-                        lmeta->tid = new_value;
-                } else {
-                        TwoPLPashaMetadataShared *smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(lmeta->migrated_row);
-                        TwoPLPashaSharedDataSCC *scc_data = smeta->get_scc_data();
-
-                        smeta->lock();
-                        DCHECK(smeta->get_reader_count() == 0);
-                        DCHECK(smeta->is_write_locked() == true);
-                        smeta->clear_write_locked();
-
-                        scc_data->tid = new_value;
-
-                        scc_manager->finish_write(smeta, coordinator_id, scc_data, sizeof(TwoPLPashaMetadataShared) + size);
-                        smeta->unlock();
-                }
-                lmeta->unlock();
-	}
-
-        void remote_write_lock_release(char *row, uint64_t size, uint64_t new_value)
-	{
-		TwoPLPashaMetadataShared *smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(row);
-                TwoPLPashaSharedDataSCC *scc_data = smeta->get_scc_data();
-                uint64_t old_value = 0;
-
-		smeta->lock();
-                DCHECK(scc_data->get_flag(TwoPLPashaSharedDataSCC::valid_flag_index) == true);
-
-                old_value = scc_data->tid;
-                DCHECK(smeta->get_reader_count() == 0);
-                DCHECK(smeta->is_write_locked() == true);
-                smeta->clear_write_locked();
-
-                scc_data->tid = new_value;
-
-                scc_manager->finish_write(smeta, coordinator_id, scc_data, sizeof(TwoPLPashaMetadataShared) + size);
-                smeta->unlock();
-	}
-
-        void modify_tuple_valid_bit(std::atomic<uint64_t> &meta, bool is_valid, bool is_insert = false)
-        {
-                TwoPLPashaMetadataLocal *lmeta = reinterpret_cast<TwoPLPashaMetadataLocal *>(meta.load());
-
-                lmeta->lock();
-                if (lmeta->is_migrated == true) {
-                        TwoPLPashaMetadataShared *smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(lmeta->migrated_row);
-                        TwoPLPashaSharedDataSCC *scc_data = smeta->get_scc_data();
-
-                        smeta->lock();
-                        DCHECK(scc_data->get_flag(TwoPLPashaSharedDataSCC::valid_flag_index) == !is_valid);
-                        if (is_valid == true) {
-                                scc_data->set_flag(TwoPLPashaSharedDataSCC::valid_flag_index);
-                        } else {
-                                scc_data->clear_flag(TwoPLPashaSharedDataSCC::valid_flag_index);
-                        }
-
-                        if (is_insert == true) {
-                                // prepare read to avoid CHECK fault in finish_write
-                                scc_manager->prepare_read(smeta, coordinator_id, scc_data, sizeof(TwoPLPashaSharedDataSCC));
-                                scc_manager->finish_write(smeta, coordinator_id, scc_data, sizeof(TwoPLPashaSharedDataSCC));
-                        }
-                        smeta->unlock();
-                } else {
-                        DCHECK(lmeta->is_valid == !is_valid);
-                        lmeta->is_valid = is_valid;
-                }
-                lmeta->unlock();
-        }
-
-        void remote_modify_tuple_valid_bit(char *row, bool is_valid, bool is_insert = false)
-        {
-                TwoPLPashaMetadataShared *smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(row);
-                TwoPLPashaSharedDataSCC *scc_data = smeta->get_scc_data();
-
-		smeta->lock();
-                DCHECK(scc_data->ref_cnt > 0);
-                DCHECK(scc_data->get_flag(TwoPLPashaSharedDataSCC::valid_flag_index) == !is_valid);
-                if (is_valid == true) {
-                        scc_data->set_flag(TwoPLPashaSharedDataSCC::valid_flag_index);
-                } else {
-                        scc_data->clear_flag(TwoPLPashaSharedDataSCC::valid_flag_index);
-                }
-
-                if (is_insert == true) {
-                        // prepare read to avoid CHECK fault in finish_write
-                        scc_manager->prepare_read(smeta, coordinator_id, scc_data, sizeof(TwoPLPashaSharedDataSCC));
-                        scc_manager->finish_write(smeta, coordinator_id, scc_data, sizeof(TwoPLPashaSharedDataSCC));
-                }
-                smeta->unlock();
-        }
-
-	static uint64_t remove_lock_bit(uint64_t value)
-	{
-		return value & ~(LOCK_BIT_MASK << LOCK_BIT_OFFSET);
-	}
-
-	static uint64_t remove_read_lock_bit(uint64_t value)
-	{
-		return value & ~(READ_LOCK_BIT_MASK << READ_LOCK_BIT_OFFSET);
-	}
-
-	static uint64_t remove_write_lock_bit(uint64_t value)
-	{
-		return value & ~(WRITE_LOCK_BIT_MASK << WRITE_LOCK_BIT_OFFSET);
-	}
-
-        void commit_pasha_metadata_init()
-        {
-                init_finished.store(1, std::memory_order_release);
-        }
-
-        void wait_for_pasha_metadata_init()
-        {
-                while (init_finished.load(std::memory_order_acquire) == 0);
-        }
-
-        CXLTableBase *get_cxl_table(std::size_t table_id, std::size_t partition_id)
-        {
-                return cxl_tbl_vecs[table_id][partition_id];
-        }
-
-        // used for modelling the overhead of always go through the CXL indexes for local search
-        void model_cxl_search_overhead(const std::tuple<MetaDataType *, void *> &row, std::size_t table_id, std::size_t partition_id, const void *key)
-        {
-                MetaDataType &meta = *std::get<0>(row);
-                TwoPLPashaMetadataLocal *lmeta = reinterpret_cast<TwoPLPashaMetadataLocal *>(meta.load());
-
-                lmeta->lock();
-                if (lmeta->is_migrated == true) {
-                        // the tuple is migrated, so we should search through the CXL index
-                        CXLTableBase *target_cxl_table = cxl_tbl_vecs[table_id][partition_id];
-                        char *migrated_row = reinterpret_cast<char *>(target_cxl_table->search(key));
-                        DCHECK(migrated_row != nullptr);
-                }
-                lmeta->unlock();
-        }
-
-        // used for remote point queries
-        char *get_migrated_row(std::size_t table_id, std::size_t partition_id, const void *key, bool inc_ref_cnt)
-        {
-                CXLTableBase *target_cxl_table = cxl_tbl_vecs[table_id][partition_id];
-                char *migrated_row = reinterpret_cast<char *>(target_cxl_table->search(key));
-                void *migration_policy_meta = nullptr;
-
-                if (migrated_row != nullptr) {
-                        TwoPLPashaMetadataShared *smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(migrated_row);
-                        TwoPLPashaSharedDataSCC *scc_data = smeta->get_scc_data();
-
-                        smeta->lock();
-                        if (scc_data->get_flag(TwoPLPashaSharedDataSCC::valid_flag_index) == true) {
-                                if (inc_ref_cnt == true) {
-                                        scc_data->ref_cnt++;
-                                        migration_policy_meta = &scc_data->migration_policy_meta;
-                                }
-                        } else {
-                                migrated_row = nullptr;
-                        }
-                        smeta->unlock();
-                }
-
-                if (migration_policy_meta != nullptr) {
-                        migration_manager->access_row(migration_policy_meta, partition_id);
-                }
-
-                return migrated_row;
-        }
-
-        // used for remote point queries
-        void release_migrated_row(std::size_t table_id, std::size_t partition_id, const void *key)
-        {
-                CXLTableBase *target_cxl_table = cxl_tbl_vecs[table_id][partition_id];
-                char *migrated_row = reinterpret_cast<char *>(target_cxl_table->search(key));
-                DCHECK(migrated_row != nullptr);
-
-                TwoPLPashaMetadataShared *smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(migrated_row);
-                TwoPLPashaSharedDataSCC *scc_data = smeta->get_scc_data();
-
-                smeta->lock();
-                DCHECK(scc_data->ref_cnt > 0);
-                scc_data->ref_cnt--;
-                smeta->unlock();
-        }
-
-        // used for remote scan
-        static void decrease_reference_count_via_ptr(void *cxl_row)
-        {
-                TwoPLPashaMetadataShared *smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(cxl_row);
-                TwoPLPashaSharedDataSCC *scc_data = smeta->get_scc_data();
-
-                smeta->lock();
-                DCHECK(scc_data->ref_cnt > 0);
-                scc_data->ref_cnt--;
-                smeta->unlock();
-        }
-
-        // used for remote point queries
-        bool remove_migrated_row(std::size_t table_id, std::size_t partition_id, const void *key)
-        {
-                CXLTableBase *target_cxl_table = cxl_tbl_vecs[table_id][partition_id];
-                return target_cxl_table->remove(key, nullptr);
-        }
-
-        migration_result move_from_hashmap_to_shared_region(ITable *table, const void *key, const std::tuple<MetaDataType *, void *> &row, bool inc_ref_cnt, void *&migration_policy_meta)
-	{
-                MetaDataType &meta = *std::get<0>(row);
-                TwoPLPashaMetadataLocal *lmeta = reinterpret_cast<TwoPLPashaMetadataLocal *>(meta.load());
-                void *local_data = std::get<1>(row);
-                bool insert_ret = false;
-                migration_result res = migration_result::FAIL_OOM;
-
-		lmeta->lock();
-                if (lmeta->is_migrated == false) {
-                        TwoPLPashaMetadataShared *smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(cxl_memory.cxlalloc_malloc_wrapper(sizeof(TwoPLPashaMetadataShared), CXLMemory::METADATA_ALLOCATION));
-                        if (smeta == nullptr) {
-                                res = migration_result::FAIL_OOM;
-                                lmeta->unlock();
-                                return res;
-                        }
-
-                        TwoPLPashaSharedDataSCC *scc_data = nullptr;
-                        if (lmeta->scc_data == nullptr || context.enable_scc == false) {
-                                // there is no cached copy in CXL - allocate SCC data
-                                scc_data = reinterpret_cast<TwoPLPashaSharedDataSCC *>(cxl_memory.cxlalloc_malloc_wrapper(sizeof(TwoPLPashaSharedDataSCC) + table->value_size(), CXLMemory::DATA_ALLOCATION));
-                                if (scc_data == nullptr) {
-                                        res = migration_result::FAIL_OOM;
-                                        lmeta->unlock();
-                                        return res;
-                                }
-
-                                lmeta->scc_data = scc_data;
-                        } else {
-                                // we have a cached copy in CXL - reuse it
-                                scc_data = lmeta->scc_data;
-                        }
-                        new(smeta) TwoPLPashaMetadataShared(scc_data);
-
-                        // init migration policy metadata
-                        migration_manager->init_migration_policy_metadata(&scc_data->migration_policy_meta, table, key, row, sizeof(TwoPLPashaMetadataShared));
-                        migration_policy_meta = scc_data->migration_policy_meta;
-
-                        // init software cache-coherence metadata
-                        scc_manager->init_scc_metadata(smeta, coordinator_id);
-
-                        // take the CXL latch
-                        smeta->lock();
-
-                        // copy metadata
-                        if (lmeta->is_valid == true) {
-                                scc_data->set_flag(TwoPLPashaSharedDataSCC::valid_flag_index);
-                        } else {
-                                scc_data->clear_flag(TwoPLPashaSharedDataSCC::valid_flag_index);
-                        }
-                        scc_data->tid = lmeta->tid;
-                        smeta->set_reader_count(read_lock_num(lmeta->tid));
-                        if (is_write_locked(lmeta->tid) == true) {
-                                smeta->set_write_locked();
-                        } else {
-                                smeta->clear_write_locked();
-                        }
-                        DCHECK(read_lock_num(lmeta->tid) == smeta->get_reader_count());
-                        DCHECK(is_write_locked(lmeta->tid) == smeta->is_write_locked());
-
-                        // copy data
-                        if (lmeta->is_data_modified_since_moved_out == true || context.enable_migration_optimization == false) {
-                                scc_manager->do_write(nullptr, coordinator_id, scc_data->data, local_data, table->value_size());
-                        }
-                        lmeta->is_data_modified_since_moved_out = false;    // optimization to reduce memcpy when moving data in
-                        smeta->clear_is_data_modified_since_moved_in();   // optimization to reduce memcpy when moving data out
-
-                        // increase the reference count for the requesting host
-                        if (inc_ref_cnt == true) {
-                                scc_data->ref_cnt++;
-                        }
-
-                        // insert into the corresponding CXL table
-                        CXLTableBase *target_cxl_table = cxl_tbl_vecs[table->tableID()][table->partitionID()];
-                        insert_ret = target_cxl_table->insert(key, smeta);
-                        DCHECK(insert_ret == true);
-
-                        // mark the local row as migrated
-                        lmeta->migrated_row = reinterpret_cast<char *>(smeta);
-                        lmeta->is_migrated = true;
-
-                        scc_manager->finish_write(smeta, coordinator_id, scc_data, sizeof(TwoPLPashaSharedDataSCC) + table->value_size());
-
-                        // release the CXL latch
-                        smeta->unlock();
-
-                        // LOG(INFO) << "moved in a row with key " << key << " from table " << table->tableID();
-
-                        res = migration_result::SUCCESS;
-                } else {
-                        if (inc_ref_cnt == true) {
-                                // increase the reference count for the requesting host, even if it is already migrated
-                                TwoPLPashaMetadataShared *smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(lmeta->migrated_row);
-                                TwoPLPashaSharedDataSCC *scc_data = smeta->get_scc_data();
-
-                                smeta->lock();
-                                scc_data->ref_cnt++;
-                                smeta->unlock();
-                        }
-                        res = migration_result::FAIL_ALREADY_IN_CXL;
-                }
-		lmeta->unlock();
-
-		return res;
-	}
-
-        migration_result move_from_btree_to_shared_region(ITable *table, const void *key, const std::tuple<MetaDataType *, void *> &row, bool inc_ref_cnt, void *&migration_policy_meta)
-	{
-                bool insert_ret = false;
-                bool update_next_key_ret = false;
-                migration_result res = migration_result::FAIL_OOM;
-
-                auto move_in_processor = [&](const void *prev_key, void *prev_meta, void *prev_data, const void *cur_key, void *cur_meta, void *cur_data, const void *next_key, void *next_meta, void *next_data) {
-                        auto prev_lmeta = reinterpret_cast<TwoPLPashaMetadataLocal *>(prev_meta);
-                        auto cur_lmeta = reinterpret_cast<TwoPLPashaMetadataLocal *>(cur_meta);
-                        auto next_lmeta = reinterpret_cast<TwoPLPashaMetadataLocal *>(next_meta);
-
-                        bool is_next_key_migrated = false, next_key_exist = false;
-                        bool is_prev_key_migrated = false, prev_key_exist = false;
-
-                        // check if the previous tuple is migrated
-                        // and update its next-key information
-                        if (prev_lmeta != nullptr) {
-                                prev_lmeta->lock();
-                                if (prev_lmeta->is_migrated == true) {
-                                        is_prev_key_migrated = true;
-                                }
-                                prev_lmeta->unlock();
-                                prev_key_exist = true;
-                        }
-
-                        // check if the next tuple is migrated
-                        // and update its prev-key information
-                        if (next_lmeta != nullptr) {
-                                next_lmeta->lock();
-                                if (next_lmeta->is_migrated == true) {
-                                        is_next_key_migrated = true;
-                                }
-                                next_lmeta->unlock();
-                                next_key_exist = true;
-                        }
-
-                        // check if the current tuple is migrated
-                        // if yes, do the migration and update the next-key information
-                        cur_lmeta->lock();
-                        if (cur_lmeta->is_migrated == false) {
-                                // allocate the CXL row
-                                TwoPLPashaMetadataShared *cur_smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(cxl_memory.cxlalloc_malloc_wrapper(sizeof(TwoPLPashaMetadataShared), CXLMemory::METADATA_ALLOCATION));
-                                if (cur_smeta == nullptr) {
-                                        res = migration_result::FAIL_OOM;
-                                        cur_lmeta->unlock();
-                                        return;
-                                }
-
-                                TwoPLPashaSharedDataSCC *cur_scc_data = nullptr;
-                                if (cur_lmeta->scc_data == nullptr || context.enable_scc == false) {
-                                        // there is no cached copy in CXL - allocate SCC data
-                                        cur_scc_data = reinterpret_cast<TwoPLPashaSharedDataSCC *>(cxl_memory.cxlalloc_malloc_wrapper(sizeof(TwoPLPashaSharedDataSCC) + table->value_size(), CXLMemory::DATA_ALLOCATION));
-                                        if (cur_scc_data == nullptr) {
-                                                res = migration_result::FAIL_OOM;
-                                                cur_lmeta->unlock();
-                                                return;
-                                        }
-
-                                        cur_lmeta->scc_data = cur_scc_data;
-                                } else {
-                                        // we have a cached copy in CXL - reuse it
-                                        cur_scc_data = cur_lmeta->scc_data;
-                                }
-                                new(cur_smeta) TwoPLPashaMetadataShared(cur_scc_data);
-
-                                // init migration policy metadata
-                                migration_manager->init_migration_policy_metadata(&cur_scc_data->migration_policy_meta, table, key, row, sizeof(TwoPLPashaMetadataShared));
-                                migration_policy_meta = cur_scc_data->migration_policy_meta;
-
-                                // init software cache-coherence metadata
-                                scc_manager->init_scc_metadata(cur_smeta, coordinator_id);
-
-                                // take the CXL latch
-                                cur_smeta->lock();
-
-                                // copy metadata
-                                if (cur_lmeta->is_valid == true) {
-                                        cur_scc_data->set_flag(TwoPLPashaSharedDataSCC::valid_flag_index);
-                                } else {
-                                        cur_scc_data->clear_flag(TwoPLPashaSharedDataSCC::valid_flag_index);
-                                }
-                                cur_scc_data->tid = cur_lmeta->tid;
-                                cur_smeta->set_reader_count(read_lock_num(cur_lmeta->tid));
-                                if (is_write_locked(cur_lmeta->tid) == true) {
-                                        cur_smeta->set_write_locked();
-                                } else {
-                                        cur_smeta->clear_write_locked();
-                                }
-                                DCHECK(read_lock_num(cur_lmeta->tid) == cur_smeta->get_reader_count());
-                                DCHECK(is_write_locked(cur_lmeta->tid) == cur_smeta->is_write_locked());
-
-                                // copy data
-                                if (cur_lmeta->is_data_modified_since_moved_out == true || context.enable_migration_optimization == false) {
-                                        scc_manager->do_write(nullptr, coordinator_id, cur_scc_data->data, cur_data, table->value_size());
-                                }
-                                cur_lmeta->is_data_modified_since_moved_out = false;    // optimization to reduce memcpy when moving data in
-                                cur_smeta->clear_is_data_modified_since_moved_in();   // optimization to reduce memcpy when moving data out
-
-                                // increase the reference count for the requesting host
-                                if (inc_ref_cnt == true) {
-                                        cur_scc_data->ref_cnt++;
-                                }
-
-                                // update the next-key information
-                                if (is_next_key_migrated == true) {
-                                        cur_smeta->set_next_key_real_bit();
-                                } else {
-                                        cur_smeta->clear_next_key_real_bit();
-                                }
-
-                                // update the prev-key information
-                                if (is_prev_key_migrated == true) {
-                                        cur_smeta->set_prev_key_real_bit();
-                                } else {
-                                        cur_smeta->clear_prev_key_real_bit();
-                                }
-
-                                // insert into the corresponding CXL table
-                                CXLTableBase *target_cxl_table = cxl_tbl_vecs[table->tableID()][table->partitionID()];
-                                insert_ret = target_cxl_table->insert(key, cur_smeta);
-                                DCHECK(insert_ret == true);
-
-                                // mark the local row as migrated
-                                cur_lmeta->migrated_row = reinterpret_cast<char *>(cur_smeta);
-                                cur_lmeta->is_migrated = true;
-
-                                scc_manager->finish_write(cur_smeta, coordinator_id, cur_scc_data, sizeof(TwoPLPashaSharedDataSCC) + table->value_size());
-
-                                // release the CXL latch
-                                cur_smeta->unlock();
-
-                                // lazily update the next-key information for the previous key
-                                if (prev_lmeta != nullptr) {
-                                        prev_lmeta->lock();
-                                        if (prev_lmeta->is_migrated == true) {
-                                                auto prev_smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(prev_lmeta->migrated_row);
-
-                                                prev_smeta->lock();
-                                                prev_smeta->set_next_key_real_bit();
-                                                prev_smeta->unlock();
-                                        }
-                                        prev_lmeta->unlock();
-                                }
-
-                                // lazily update the next-key information for the previous key
-                                if (next_lmeta != nullptr) {
-                                        next_lmeta->lock();
-                                        if (next_lmeta->is_migrated == true) {
-                                                auto next_smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(next_lmeta->migrated_row);
-
-                                                next_smeta->lock();
-                                                next_smeta->set_prev_key_real_bit();
-                                                next_smeta->unlock();
-                                        }
-                                        next_lmeta->unlock();
-                                }
-
-                                res = migration_result::SUCCESS;
-                        } else {
-                                // lazily update the next-key information for the previous key
-                                if (prev_lmeta != nullptr) {
-                                        prev_lmeta->lock();
-                                        if (prev_lmeta->is_migrated == true) {
-                                                auto prev_smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(prev_lmeta->migrated_row);
-
-                                                prev_smeta->lock();
-                                                prev_smeta->set_next_key_real_bit();
-                                                prev_smeta->unlock();
-                                        }
-                                        prev_lmeta->unlock();
-                                }
-
-                                // lazily update the next-key information for the previous key
-                                if (next_lmeta != nullptr) {
-                                        next_lmeta->lock();
-                                        if (next_lmeta->is_migrated == true) {
-                                                auto next_smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(next_lmeta->migrated_row);
-
-                                                next_smeta->lock();
-                                                next_smeta->set_prev_key_real_bit();
-                                                next_smeta->unlock();
-                                        }
-                                        next_lmeta->unlock();
-                                }
-
-                                if (inc_ref_cnt == true) {
-                                        // increase the reference count for the requesting host, even if it is already migrated
-                                        TwoPLPashaMetadataShared *cur_smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(cur_lmeta->migrated_row);
-                                        auto cur_scc_data = reinterpret_cast<TwoPLPashaSharedDataSCC *>(cur_smeta->get_scc_data());
-
-                                        cur_smeta->lock();
-                                        cur_scc_data->ref_cnt++;
-                                        cur_smeta->unlock();
-                                }
-                                res = migration_result::FAIL_ALREADY_IN_CXL;
-
-                                // the next-key information should already been updated
-                        }
-                        cur_lmeta->unlock();
-		};
-
-                // update next-key information
-                update_next_key_ret = table->search_and_update_next_key_info(key, move_in_processor);
-                DCHECK(update_next_key_ret == true);
-
-		return res;
-	}
-
-        migration_result move_from_partition_to_shared_region(ITable *table, const void *key, const std::tuple<MetaDataType *, void *> &row, bool inc_ref_cnt, void *&migration_policy_meta)
-	{
-                migration_result res = migration_result::FAIL_OOM;
-
-                if (this->context.enable_phantom_detection == true) {
-                        if (table->tableType() == ITable::HASHMAP) {
-                                res = move_from_hashmap_to_shared_region(table, key, row, inc_ref_cnt, migration_policy_meta);
-                        } else if (table->tableType() == ITable::BTREE) {
-                                res = move_from_btree_to_shared_region(table, key, row, inc_ref_cnt, migration_policy_meta);
-                        } else {
-                                DCHECK(0);
-                        }
-                } else {
-                        res = move_from_hashmap_to_shared_region(table, key, row, inc_ref_cnt, migration_policy_meta);
-                }
-
-                // statistics
-                if (res == migration_result::SUCCESS) {
-                        // LOG(INFO) << "moved in a row with key " << table->get_plain_key(key) << " from table " << table->tableID();
-                        num_data_move_in.fetch_add(1);
-                }
-
-		return res;
-	}
-
-        bool move_from_hashmap_to_partition(ITable *table, const void *key, const std::tuple<MetaDataType *, void *> &row)
-	{
-                MetaDataType &meta = *std::get<0>(row);
-		TwoPLPashaMetadataLocal *lmeta = reinterpret_cast<TwoPLPashaMetadataLocal *>(meta.load());
-                void *local_data = std::get<1>(row);
-                bool ret = false;
-
-                lmeta->lock();
-                if (lmeta->is_migrated == true) {
-                        TwoPLPashaMetadataShared *smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(lmeta->migrated_row);
-                        TwoPLPashaSharedDataSCC *scc_data = smeta->get_scc_data();
-
-                        // take the CXL latch
-                        smeta->lock();
-
-                        // reference count > 0, cannot move out the tuple
-                        if (scc_data->ref_cnt > 0) {
-                                smeta->unlock();
-                                lmeta->unlock();
-                                return false;
-                        }
-
-                        scc_manager->prepare_read(smeta, coordinator_id, scc_data, sizeof(TwoPLPashaSharedDataSCC) + table->value_size());
-
-                        // copy metadata back
-                        lmeta->is_valid = scc_data->get_flag(TwoPLPashaSharedDataSCC::valid_flag_index);
-                        lmeta->tid = scc_data->tid;
-                        set_read_lock_num(lmeta->tid, smeta->get_reader_count());
-                        if (smeta->is_write_locked() == true) {
-                                set_write_lock_bit(lmeta->tid);
-                        } else {
-                                clear_write_lock_bit(lmeta->tid);
-                        }
-                        DCHECK(read_lock_num(lmeta->tid) == smeta->get_reader_count());
-                        DCHECK(is_write_locked(lmeta->tid) == smeta->is_write_locked());
-
-                        // copy data back
-                        if (smeta->is_data_modified_since_moved_in() == true || context.enable_migration_optimization == false) {
-                                scc_manager->do_read(nullptr, coordinator_id, local_data, scc_data->data, table->value_size());
-                        }
-                        lmeta->is_data_modified_since_moved_out = false;
-                        smeta->clear_is_data_modified_since_moved_in();
-
-                        // set the migrated row as invalid
-                        scc_data->clear_flag(TwoPLPashaSharedDataSCC::valid_flag_index);
-
-                        // remove from CXL index
-                        CXLTableBase *target_cxl_table = cxl_tbl_vecs[table->tableID()][table->partitionID()];
-                        ret = target_cxl_table->remove(key, lmeta->migrated_row);
-                        DCHECK(ret == true);
-
-                        // mark the local row as not migrated
-                        lmeta->migrated_row = nullptr;
-                        lmeta->is_migrated = false;
-
-                        // free the CXL row
-                        if (context.enable_scc == false) {
-                                cxl_memory.cxlalloc_free_wrapper(smeta->get_scc_data(), sizeof(TwoPLPashaSharedDataSCC) + table->value_size(), CXLMemory::DATA_FREE);
-                                global_ebr_meta->add_retired_object(smeta->get_scc_data(), sizeof(TwoPLPashaSharedDataSCC) + table->value_size(), CXLMemory::DATA_FREE);
-                        }
-                        cxl_memory.cxlalloc_free_wrapper(smeta, sizeof(TwoPLPashaMetadataShared), CXLMemory::METADATA_FREE);
-                        global_ebr_meta->add_retired_object(smeta, sizeof(TwoPLPashaMetadataShared), CXLMemory::METADATA_FREE);
-
-                        // release the CXL latch
-                        smeta->unlock();
-                } else {
-                        DCHECK(0);
-                }
-                lmeta->unlock();
-
-                return true;
-	}
-
-        bool move_from_btree_to_partition(ITable *table, const void *key, const std::tuple<MetaDataType *, void *> &row)
-	{
-                bool move_out_success = false;
-                bool ret = false;
-
-                auto move_out_processor = [&](const void *prev_key, void *prev_meta, void *prev_data, const void *cur_key, void *cur_meta, void *cur_data, const void *next_key, void *next_meta, void *next_data) {
-                        auto prev_lmeta = reinterpret_cast<TwoPLPashaMetadataLocal *>(prev_meta);
-                        auto cur_lmeta = reinterpret_cast<TwoPLPashaMetadataLocal *>(cur_meta);
-                        auto next_lmeta = reinterpret_cast<TwoPLPashaMetadataLocal *>(next_meta);
-
-                        bool is_cur_tuple_moved_out = false;
-
-                        // eagerly update the next-key information for the previous tuple
-                        if (prev_lmeta != nullptr) {
-                                prev_lmeta->lock();
-                                if (prev_lmeta->is_migrated == true) {
-                                        auto prev_smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(prev_lmeta->migrated_row);
-
-                                        prev_smeta->lock();
-                                        prev_smeta->clear_next_key_real_bit();
-                                        prev_smeta->unlock();
-                                }
-                                prev_lmeta->unlock();
-                        }
-
-                        // eagerly update the prev-key information for the next tuple
-                        if (next_lmeta != nullptr) {
-                                next_lmeta->lock();
-                                if (next_lmeta->is_migrated == true) {
-                                        auto next_smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(next_lmeta->migrated_row);
-
-                                        next_smeta->lock();
-                                        next_smeta->clear_prev_key_real_bit();
-                                        next_smeta->unlock();
-                                }
-                                next_lmeta->unlock();
-                        }
-
-                        cur_lmeta->lock();
-                        DCHECK(cur_lmeta->is_valid = true);
-                        if (cur_lmeta->is_migrated == true) {
-                                TwoPLPashaMetadataShared *cur_smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(cur_lmeta->migrated_row);
-                                TwoPLPashaSharedDataSCC *cur_scc_data = cur_smeta->get_scc_data();
-
-                                // take the CXL latch
-                                cur_smeta->lock();
-
-                                // reference count > 0, cannot move out the tuple -> early return
-                                if (cur_scc_data->ref_cnt > 0) {
-                                        cur_smeta->unlock();
-                                        cur_lmeta->unlock();
-                                        move_out_success = false;
-                                        return;
-                                }
-
-                                scc_manager->prepare_read(cur_smeta, coordinator_id, cur_scc_data, sizeof(TwoPLPashaSharedDataSCC) + table->value_size());
-
-                                // copy metadata back
-                                cur_lmeta->is_valid = cur_scc_data->get_flag(TwoPLPashaSharedDataSCC::valid_flag_index);
-                                cur_lmeta->tid = cur_scc_data->tid;
-                                set_read_lock_num(cur_lmeta->tid, cur_smeta->get_reader_count());
-                                if (cur_smeta->is_write_locked() == true) {
-                                        set_write_lock_bit(cur_lmeta->tid);
-                                } else {
-                                        clear_write_lock_bit(cur_lmeta->tid);
-                                }
-                                DCHECK(read_lock_num(cur_lmeta->tid) == cur_smeta->get_reader_count());
-                                DCHECK(is_write_locked(cur_lmeta->tid) == cur_smeta->is_write_locked());
-
-                                // copy data back
-                                if (cur_smeta->is_data_modified_since_moved_in() == true || context.enable_migration_optimization == false) {
-                                        scc_manager->do_read(nullptr, coordinator_id, cur_data, cur_smeta->get_scc_data()->data, table->value_size());
-                                }
-                                cur_lmeta->is_data_modified_since_moved_out = false;
-                                cur_smeta->clear_is_data_modified_since_moved_in();
-
-                                // set the migrated row as invalid
-                                cur_scc_data->clear_flag(TwoPLPashaSharedDataSCC::valid_flag_index);
-
-                                // mark the local row as not migrated
-                                cur_lmeta->migrated_row = nullptr;
-                                cur_lmeta->is_migrated = false;
-
-                                // free the CXL row
-                                if (context.enable_scc == false) {
-                                        cxl_memory.cxlalloc_free_wrapper(cur_smeta->get_scc_data(), sizeof(TwoPLPashaSharedDataSCC) + table->value_size(), CXLMemory::DATA_FREE);
-                                        global_ebr_meta->add_retired_object(cur_smeta->get_scc_data(), sizeof(TwoPLPashaSharedDataSCC) + table->value_size(), CXLMemory::DATA_FREE);
-                                }
-                                cxl_memory.cxlalloc_free_wrapper(cur_smeta, sizeof(TwoPLPashaMetadataShared), CXLMemory::METADATA_FREE);
-                                global_ebr_meta->add_retired_object(cur_smeta, sizeof(TwoPLPashaMetadataShared), CXLMemory::METADATA_FREE);
-
-                                // release the CXL latch
-                                cur_smeta->unlock();
-
-                                // remove the current-key from the CXL index
-                                // it is safe to do so because there is no concurrent data move in/out
-                                CXLTableBase *target_cxl_table = cxl_tbl_vecs[table->tableID()][table->partitionID()];
-                                ret = target_cxl_table->remove(key, nullptr);
-                                DCHECK(ret == true);
-                        } else {
-                                DCHECK(0);
-                        }
-                        cur_lmeta->unlock();
-
-                        move_out_success = true;
-		};
-
-                // update next-key information
-                ret = table->search_and_update_next_key_info(key, move_out_processor);
-                DCHECK(ret == true);
-
-		return move_out_success;
-	}
-
-        bool move_from_shared_region_to_partition(ITable *table, const void *key, const std::tuple<MetaDataType *, void *> &row)
-	{
-                bool move_out_success = false;
-
-                if (this->context.enable_phantom_detection == true) {
-                        if (table->tableType() == ITable::HASHMAP) {
-                                move_out_success = move_from_hashmap_to_partition(table, key, row);
-                        } else if (table->tableType() == ITable::BTREE) {
-                                move_out_success = move_from_btree_to_partition(table, key, row);
-                        } else {
-                                DCHECK(0);
-                        }
-                } else {
-                        move_out_success = move_from_hashmap_to_partition(table, key, row);
-                }
-
-                // statistics
-                if (move_out_success == true) {
-                        // LOG(INFO) << "moved out a row with key " << table->get_plain_key(key) << " from table " << table->tableID();
-                        num_data_move_out.fetch_add(1);
-                }
-
-		return move_out_success;
-	}
-
-        bool insert_and_update_next_key_info(ITable *table, const void *key, const void *value, bool require_lock_next_key, ITable::row_entity &next_row_entity)
-        {
-                auto adjacent_tuples_processor = [&](const void *prev_key, MetaDataType *prev_meta, void *prev_data, const void *next_key, MetaDataType *next_meta, void *next_data) -> bool {
-                        TwoPLPashaMetadataLocal *prev_lmeta = nullptr, *next_lmeta = nullptr;
-                        if (prev_meta != nullptr) {
-                                prev_lmeta = reinterpret_cast<TwoPLPashaMetadataLocal *>(prev_meta->load());
-                        }
-                        if (next_meta != nullptr) {
-                                next_lmeta = reinterpret_cast<TwoPLPashaMetadataLocal *>(next_meta->load());
-                        }
-
-                        if (require_lock_next_key == true) {
-                                // try to acquire the write lock of the next key
-                                DCHECK(next_meta != nullptr);
-                                std::atomic<uint64_t> &meta = *reinterpret_cast<std::atomic<uint64_t> *>(next_meta);
-                                bool lock_success = false;
-                                write_lock(meta, next_data, table->value_size(), lock_success);
-                                if (lock_success == true) {
-                                        ITable::row_entity next_row(next_key, table->key_size(), &meta, next_data, table->value_size());
-                                        next_row_entity = next_row;
-
-                                        // update the next key information for the previous key
-                                        if (prev_lmeta != nullptr) {
-                                                prev_lmeta->lock();
-                                                if (prev_lmeta->is_migrated == true) {
-                                                        auto prev_smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(prev_lmeta->migrated_row);
-
-                                                        prev_smeta->lock();
-                                                        prev_smeta->clear_next_key_real_bit();
-                                                        prev_smeta->unlock();
-                                                }
-                                                prev_lmeta->unlock();
-                                        }
-
-                                        // update the previous key information for the next key
-                                        if (next_lmeta != nullptr) {
-                                                next_lmeta->lock();
-                                                if (next_lmeta->is_migrated == true) {
-                                                        auto next_smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(next_lmeta->migrated_row);
-
-                                                        next_smeta->lock();
-                                                        next_smeta->clear_prev_key_real_bit();
-                                                        next_smeta->unlock();
-                                                }
-                                                next_lmeta->unlock();
-                                        }
-                                }
-                                return lock_success;
-                        } else {
-                                // update the next key information for the previous key
-                                if (prev_lmeta != nullptr) {
-                                        prev_lmeta->lock();
-                                        if (prev_lmeta->is_migrated == true) {
-                                                auto prev_smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(prev_lmeta->migrated_row);
-
-                                                prev_smeta->lock();
-                                                prev_smeta->clear_next_key_real_bit();
-                                                prev_smeta->unlock();
-                                        }
-                                        prev_lmeta->unlock();
-                                }
-
-                                // update the previous key information for the next key
-                                if (next_lmeta != nullptr) {
-                                        next_lmeta->lock();
-                                        if (next_lmeta->is_migrated == true) {
-                                                auto next_smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(next_lmeta->migrated_row);
-
-                                                next_smeta->lock();
-                                                next_smeta->clear_prev_key_real_bit();
-                                                next_smeta->unlock();
-                                        }
-                                        next_lmeta->unlock();
-                                }
-                                return true;
-                        }
-                };
-
-                // insert a placeholder and update adjacent tuple information if necessary
-                return table->insert_and_process_adjacent_tuples(key, value, adjacent_tuples_processor, true);
-        }
-
-        bool delete_and_update_next_key_info(ITable *table, const void *key, bool is_local_delete, bool &need_move_out_from_migration_tracker, void *&migration_policy_meta)
-	{
-                 auto adjacent_tuples_processor = [&](const void *prev_key, void *prev_meta, void *prev_data, const void *cur_key, void *cur_meta, void *cur_data, const void *next_key, void *next_meta, void *next_data) -> bool {
-                        auto prev_lmeta = reinterpret_cast<TwoPLPashaMetadataLocal *>(prev_meta);
-                        auto cur_lmeta = reinterpret_cast<TwoPLPashaMetadataLocal *>(cur_meta);
-                        auto next_lmeta = reinterpret_cast<TwoPLPashaMetadataLocal *>(next_meta);
-
-                        bool is_next_key_migrated = false;
-                        bool is_prev_key_migrated = false;
-                        bool need_remove_from_cxl_index = false;
-
-                        // take the latches of the previous and the next keys
-                        if (prev_lmeta != nullptr) {
-                                prev_lmeta->lock();
-                        }
-                        if (next_lmeta != nullptr) {
-                                next_lmeta->lock();
-                        }
-
-                        // update the next-key information for the previous key
-                        if (prev_lmeta != nullptr) {
-                                if (prev_lmeta->is_migrated == true) {
-                                        auto prev_smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(prev_lmeta->migrated_row);
-
-                                        prev_smeta->lock();
-                                        if (next_lmeta != nullptr && next_lmeta->is_migrated == false) {
-                                                prev_smeta->clear_next_key_real_bit();
-                                        } else if (next_lmeta != nullptr && next_lmeta->is_migrated == true) {
-                                                // We should treat migrated tuples as equal no matter they are valid or not.
-                                                // Since we are removing the migrated tuple but keeping the local tuple, we should mark the next key as false.
-                                                prev_smeta->clear_next_key_real_bit();
-                                        } else {
-                                                prev_smeta->clear_next_key_real_bit();
-                                        }
-                                        prev_smeta->unlock();
-                                }
-                        }
-
-                        // update the prev-key information for next key
-                        if (next_lmeta != nullptr) {
-                                if (next_lmeta->is_migrated == true) {
-                                        auto next_smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(next_lmeta->migrated_row);
-
-                                        next_smeta->lock();
-                                        if (prev_lmeta != nullptr && prev_lmeta->is_migrated == false) {
-                                                next_smeta->clear_prev_key_real_bit();
-                                        } else if (prev_lmeta != nullptr && prev_lmeta->is_migrated == true) {
-                                                // We should treat migrated tuples as equal no matter they are valid or not.
-                                                // Since we are removing the migrated tuple but keeping the local tuple, we should mark the previous key as false.
-                                                next_smeta->clear_prev_key_real_bit();
-                                        } else {
-                                                next_smeta->clear_prev_key_real_bit();
-                                        }
-                                        next_smeta->unlock();
-                                }
-                        }
-
-                        // release the latches of the previous and the next keys
-                        if (prev_lmeta != nullptr) {
-                                prev_lmeta->unlock();
-                        }
-                        if (next_lmeta != nullptr) {
-                                next_lmeta->unlock();
-                        }
-
-                        // mark both the local and the migrated tuples as invalid
-                        DCHECK(cur_lmeta != nullptr);
-                        cur_lmeta->lock();
-                        if (cur_lmeta->is_migrated == true) {
-                                auto cur_smeta = reinterpret_cast<TwoPLPashaMetadataShared *>(cur_lmeta->migrated_row);
-                                auto cur_scc_data = cur_smeta->get_scc_data();
-
-                                cur_smeta->lock();
-                                if (is_local_delete == true) {
-                                        DCHECK(cur_scc_data->get_flag(TwoPLPashaSharedDataSCC::valid_flag_index) == true);
-                                        cur_scc_data->clear_flag(TwoPLPashaSharedDataSCC::valid_flag_index);
-                                } else {
-                                        DCHECK(cur_scc_data->get_flag(TwoPLPashaSharedDataSCC::valid_flag_index) == false);
-                                }
-                                migration_policy_meta = cur_scc_data->migration_policy_meta;
-                                
-                                // free the CXL row
-                                if (context.enable_scc == false) {
-                                        cxl_memory.cxlalloc_free_wrapper(cur_scc_data, sizeof(TwoPLPashaSharedDataSCC) + table->value_size(), CXLMemory::DATA_FREE);
-                                        global_ebr_meta->add_retired_object(cur_scc_data, sizeof(TwoPLPashaSharedDataSCC) + table->value_size(), CXLMemory::DATA_FREE);
-                                }
-                                cxl_memory.cxlalloc_free_wrapper(cur_smeta, sizeof(TwoPLPashaMetadataShared), CXLMemory::METADATA_FREE);
-                                global_ebr_meta->add_retired_object(cur_smeta, sizeof(TwoPLPashaMetadataShared), CXLMemory::METADATA_FREE);
-                                
-                                cur_smeta->unlock();
-
-                                need_remove_from_cxl_index = true;
-                                need_move_out_from_migration_tracker = true;
-
-                                cur_lmeta->migrated_row = nullptr;
-                                cur_lmeta->is_migrated = false;
-                        }
-
-                        // local tuple might be invalid here because it can be moved back after being marked as invalid by a remote host
-                        cur_lmeta->is_valid = false;
-                        cur_lmeta->unlock();
-
-                        // remove the migrated row from the CXL index
-                        if (need_remove_from_cxl_index) {
-                                bool remove_success = remove_migrated_row(table->tableID(), table->partitionID(), key);
-                                DCHECK(remove_success == true);
-                        }
-
-                        return true;
-                };
-
-                // update next key info, mark both the local and the migrated tuples as invalid, and remove the migrated tuple
-                bool success = table->remove_and_process_adjacent_tuples(key, adjacent_tuples_processor);
-                DCHECK(success == true);
-
-                return true;
-	}
-
-    public:
-	static constexpr int LOCK_BIT_OFFSET = 58;
-	static constexpr uint64_t LOCK_BIT_MASK = 0x3full;
-
-	static constexpr int READ_LOCK_BIT_OFFSET = 58;
-	static constexpr uint64_t READ_LOCK_BIT_MASK = 0x1full;
-
-	static constexpr int WRITE_LOCK_BIT_OFFSET = 63;
-	static constexpr uint64_t WRITE_LOCK_BIT_MASK = 0x1ull;
-
-    private:
-        std::size_t coordinator_id;
-
-        Context context;
-
-        std::vector<std::vector<CXLTableBase *> > &cxl_tbl_vecs;
-
-        std::atomic<uint64_t> init_finished;
+      }
+    }
+  }
+
+  size_t move_row_out(size_t limit) {
+    EbrGuard guard(ebr);
+    const auto count = clock.move_row_out(limit, [&](ClockTrackerNode &victim) {
+      return move_from_btree_to_partition(victim) == RowAccessStatus::kOk;
+    });
+    move_out_count.fetch_add(count, relaxed);
+    return count;
+  }
+
+  bool delete_and_update_next_key_info(std::string_view key) {
+    for (;;) {
+      {
+        EbrGuard guard(ebr);
+        auto status = erase(key);
+        if (status == RowAccessStatus::kOk) return true;
+        if (status == RowAccessStatus::kNotFound) return false;
+      }
+      _mm_pause();
+    }
+  }
+
+ private:
+  const bool optimize_;
+  TwoPLPashaSharedDataSCC *payload(uint64_t word) const {
+    return memory.resolve<TwoPLPashaSharedDataSCC>(shared_pool, word & Shared::kOffset, 64);
+  }
+  Local *local(const Entry *entry) const { return entry ? resolve(entry->value) : nullptr; }
+  static bool real(Local *l) { return !l || (l->flags() & Local::kMigrated); }
+
+  void neighbor(Local *l, uint64_t bit, bool set) {
+    if (l && (l->flags() & Local::kMigrated))
+      l->migrated_row.get(memory.base())->set_bit(bit, set);
+  }
+
+  void adjacent(const LockedRows &rows, bool migrated) {
+    neighbor(rows.prev, Shared::kNext, migrated);
+    neighbor(rows.next, Shared::kPrev, migrated);
+  }
+
+  InsertResult insert_and_update_next_key_info(const Key &key, std::string_view value) {
+    return table.insert_and_process_adjacent_tuples(key, [&](auto *prev, LocalValue &out, auto *next) {
+      const auto idx = Local::size_class(value.size());
+      Slot slot(memory, local_pool, Local::bytes(idx));
+      if (!slot.get()) return false;
+      auto *l = new (slot.get()) Local;
+      l->initialize(idx, value);
+      LockedRows rows(local(prev), l, local(next));
+      adjacent(rows, false);
+      out = LocalValue::stage(memory.pointer_to_offset(local_pool, l));
+      slot.publish();
+      return true;
+    });
+  }
+
+  PutStatus update(Local *l, uint8_t flags, std::string_view value) {
+    if (flags & Local::kMigrated)
+      return remote_update(l->migrated_row.get(memory.base()), value, true);
+    l->update(value, flags);
+    return PutStatus::kOk;
+  }
+
+  void retire_local(Local *l, bool deleted) {
+    if (l->flags() & Local::kHasData)
+      ebr.Retire(Kind::kSharedRow, l->scc_data.get(memory.base()), l->scc_capacity(), deleted);
+    ebr.Retire(Kind::kPrivRow, l, l->slot_bytes(), deleted);
+  }
+
+  PutStatus grow(std::string_view key, std::string_view value, bool prism_fallback) {
+    std::lock_guard lock(clock.tracker);
+    PutStatus status = PutStatus::kRetry;
+    LocalValue old;
+    if (table.update_value(key, old, [&](LocalValue v, LocalValue &out) {
+      auto *l = resolve(v);
+      std::lock_guard row(*l);
+      auto flags = l->flags();
+      bool migrated = flags & Local::kMigrated;
+      if (migrated && prism_fallback) return false;
+      if (value.size() <= l->data_capacity()) {
+        status = update(l, flags, value);
+        return false;
+      }
+      const auto idx = Local::size_class(value.size());
+      const auto bytes = Local::bytes(idx);
+      Slot slot(memory, local_pool, bytes);
+#ifndef NDEBUG
+      if (TigonDebugHooks::fail_growth.load(relaxed)) {
+        status = PutStatus::kOutOfMemory;
+        return false;
+      }
+#endif
+      Slot data(memory, shared_pool, migrated ? bytes : 0);
+      if (!slot.get() || (migrated && !data.get())) {
+        status = PutStatus::kOutOfMemory;
+        return false;
+      }
+      auto *fresh = new (slot.get()) Local;
+      fresh->initialize(idx, value);
+      if (migrated) {
+        auto *s = l->migrated_row.get(memory.base());
+        status = remote_update(s, value, true, data.get());
+        if (status != PutStatus::kOk) return false;
+        fresh->scc_data.Store(memory.base(), data.get());
+        fresh->migrated_row.Store(memory.base(), s);
+        fresh->set_flags(Local::kMigrated | Local::kHasData | (idx << 4));
+        auto *node = l->node();
+        fresh->set_node(node);
+        node->lmeta = fresh;
+        data.publish();
+      }
+      l->set_flags(flags | Local::kDetached);
+      out = LocalValue::stage(memory.pointer_to_offset(local_pool, fresh));
+      slot.publish();
+      status = PutStatus::kOk;
+      return true;
+    })) retire_local(resolve(old), false);
+    return status;
+  }
+
+  MigrationStatus move_from_btree_to_shared_region(const Key &key, LockedRows &rows) {
+    auto *l = rows.cur;
+    const auto flags = l->flags();
+    const auto len = l->length();
+    const bool reuse = (flags & Local::kHasData) && l->scc_capacity() >= l->data_capacity();
+    const auto idx = reuse ? flags >> 4 : l->index();
+    Slot meta(memory, meta_pool, sizeof(Shared));
+    if (!meta.get()) return MigrationStatus::kHwccFull;
+    Slot fresh(memory, shared_pool, reuse ? 0 : Local::bytes(idx));
+    auto *data = reuse ? l->scc_data.get(memory.base()) : fresh.get();
+    if (!data) return MigrationStatus::kSwccFull;
+    auto *s = new (meta.get()) Shared;
+    auto node = std::make_unique<ClockTrackerNode>(
+        ClockTrackerNode{l, s, FixedBytesKey<32>::from(key.view())});
+    auto word = memory.pointer_to_offset(shared_pool, data) | Shared::kValid |
+                (real(rows.prev) ? Shared::kPrev : 0) | (real(rows.next) ? Shared::kNext : 0);
+    if (!reuse || !optimize_ || (flags & Local::kDirty)) {
+      scc.copy_from_private(data, l->data, len);
+      word = scc.finish_write(word, data, len);
+    } else {
+      word |= scc.self_bit;
+    }
+    s->initialize(word, len);
+#ifndef NDEBUG
+    if (TigonDebugHooks::fail_migration.load(relaxed)) return MigrationStatus::kHwccFull;
+#endif
+    auto result = shared.insert(key, SharedValue::stage(memory.pointer_to_offset(meta_pool, s)));
+    if (result == InsertResult::kOutOfMemory) return MigrationStatus::kHwccFull;
+    CX_CHECK(result == InsertResult::kInserted);
+    fresh.publish();
+    meta.publish();
+#ifndef NDEBUG
+    TigonDebugHooks::run(TigonDebugHooks::after_insert, s);
+#endif
+    adjacent(rows, true);
+    if (!reuse && (flags & Local::kHasData))
+      ebr.Retire(Kind::kSharedRow, l->scc_data.get(memory.base()), l->scc_capacity());
+    l->scc_data.Store(memory.base(), data);
+    l->migrated_row.Store(memory.base(), s);
+    l->set_flags(Local::kMigrated | Local::kHasData | (idx << 4));
+    l->set_node(node.get());
+    clock.tracker.track(node.release());
+    return MigrationStatus::kOk;
+  }
+
+  struct Snapshot {
+    uint64_t word;
+    uint16_t length;
+  };
+
+  static RowAccessStatus invalidate(Shared *s, Snapshot &snapshot) {
+    auto word = s->lock();
+    uint32_t expected = 0;
+    if (!(word & Shared::kValid) ||
+        !s->cas(expected, Shared::kWriteLockMask, std::memory_order_acquire)) {
+      s->unlock(word);
+      return RowAccessStatus::kBusy;
+    }
+    snapshot = {word, s->length()};
+    s->unlock(word & ~Shared::kValid);
+#ifndef NDEBUG
+    TigonDebugHooks::run(TigonDebugHooks::after_invalidate, s);
+#endif
+    return RowAccessStatus::kOk;
+  }
+
+  RowAccessStatus move_from_btree_to_partition(ClockTrackerNode &node) {
+    auto key = node.key.view();
+    RowAccessStatus status = RowAccessStatus::kBusy;
+    const bool found = table.lookup_with_adjacent(key, [&](auto *prev, const Entry &cur, auto *next) {
+      LockedRows rows(local(prev), resolve(cur.value), local(next));
+      auto *l = rows.cur;
+      CX_CHECK(l == node.lmeta && l->node() == &node);
+      Snapshot snap;
+      status = invalidate(node.smeta, snap);
+      if (status != RowAccessStatus::kOk) return true;
+      adjacent(rows, false);
+#ifndef NDEBUG
+      TigonDebugHooks::run(TigonDebugHooks::before_remove, node.smeta);
+#endif
+      if ((snap.word & Shared::kModified) || !optimize_) {
+        auto *data = payload(snap.word);
+        CX_CHECK(snap.length <= l->data_capacity());
+        scc.prepare_read(snap.word, data, snap.length);
+        latency_sim::FixedLatencyMemcpySharedToShared(priv, l->data, sw, data, snap.length);
+        l->set_length(snap.length);
+      }
+      CX_CHECK(shared.remove(key));
+      l->migrated_row.Reset();
+      l->set_flags(l->flags() & ~(Local::kMigrated | Local::kDirty));
+      l->set_node(nullptr);
+      return true;
+    });
+    CX_CHECK(found);
+    if (status == RowAccessStatus::kOk) ebr.Retire(Kind::kSmeta, node.smeta);
+    return status;
+  }
+
+  RowAccessStatus erase(std::string_view key) {
+    Local *l = nullptr;
+    Shared *s = nullptr;
+    {
+      std::lock_guard lock(clock.tracker);
+      std::optional<LockedRows> rows;
+      const bool removed = table.remove_and_process_adjacent_tuples(key,
+          [&](auto *prev, const Entry &cur, auto *next) {
+            l = resolve(cur.value);
+            rows.emplace(local(prev), l, local(next));
+            if (l->flags() & Local::kMigrated) {
+              s = l->migrated_row.get(memory.base());
+              Snapshot snap;
+              if (invalidate(s, snap) != RowAccessStatus::kOk) return false;
+              CX_CHECK(shared.remove(key, true));
+            }
+            return true;
+          }, [&] {
+            neighbor(rows->prev, Shared::kNext, real(rows->next));
+            neighbor(rows->next, Shared::kPrev, real(rows->prev));
+            if (s) {
+              clock.tracker.untrack(l->node());
+              l->set_node(nullptr);
+            }
+            l->set_flags(l->flags() | Local::kDetached);
+            rows.reset();
+          });
+      if (!removed) return l ? RowAccessStatus::kBusy : RowAccessStatus::kNotFound;
+    }
+    if (s) ebr.Retire(Kind::kSmeta, s, sizeof(Shared), true);
+    retire_local(l, true);
+    return RowAccessStatus::kOk;
+  }
 };
-
-extern TwoPLPashaHelper *twopl_pasha_global_helper;
-
-} // namespace star
+}

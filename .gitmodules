@@ -1,0 +1,27 @@
+[submodule "thirdparty_libs/latency_sim"]
+	path = thirdparty_libs/latency_sim
+	url = https://github.com/J-XZ/latency_sim.git
+	branch = my-work
+[submodule "thirdparty_libs/cxl_shm_runtime"]
+	path = thirdparty_libs/cxl_shm_runtime
+	url = https://github.com/J-XZ/cxl_shm_runtime.git
+	branch = main
+[submodule "thirdparty_libs/cxl_kv_bench"]
+	path = thirdparty_libs/cxl_kv_bench
+	url = https://github.com/J-XZ/cxl_kv_bench.git
+	branch = main
+[submodule "thirdparty_libs/cxl_vm_infra"]
+	path = thirdparty_libs/cxl_vm_infra
+	url = https://github.com/J-XZ/cxl_vm_infra.git
+	branch = main
+[submodule "thirdparty_libs/YCSB-cpp"]
+	path = thirdparty_libs/YCSB-cpp
+	url = https://github.com/J-XZ/YCSB-cpp.git
+	branch = cxlkv_trace
+[submodule "thirdparty_libs/simplest_distributed_lock"]
+	path = thirdparty_libs/simplest_distributed_lock
+	url = https://github.com/J-XZ/simplest_distributed_lock.git
+[submodule "thirdparty_libs/colorful_thread_safe_print"]
+	path = thirdparty_libs/colorful_thread_safe_print
+	url = https://github.com/J-XZ/colorful_thread_safe_print.git
+	branch = my-work

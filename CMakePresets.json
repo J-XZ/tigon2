@@ -1,0 +1,114 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": { "major": 3, "minor": 22, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "CXL_SHM_MALLOC": "je",
+        "CXL_SHM_SWCC_COHERENCE_CHECK": "OFF",
+        "CXL_SHM_ENABLE_LTO": "OFF",
+        "CXL_SHM_ENABLE_ASAN": "OFF",
+        "LATENCY_SIM_COMPILE_OFF": "OFF",
+        "LATENCY_SIM_VALGRIND_CHECK": "OFF",
+        "LATENCY_SIM_E2E_NDEBUG": "OFF",
+        "CXL_SHM_ENABLE_FRAME_POINTERS": "OFF"
+      },
+      "environment": {
+        "CCACHE_DIR": "${sourceDir}/.cxlkv/ccache",
+        "CCACHE_TEMPDIR": "${sourceDir}/.cxlkv/tmp/ccache",
+        "CCACHE_MAXSIZE": "20G",
+        "CCACHE_COMPRESS": "1",
+        "CCACHE_BASEDIR": "${sourceDir}",
+        "CCACHE_NOHASHDIR": "1",
+        "CCACHE_SLOPPINESS": "pch_defines,time_macros"
+      }
+    },
+    {
+      "name": "dev",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CXL_SHM_ENABLE_LTO": "OFF",
+        "LATENCY_SIM_COMPILE_OFF": "OFF",
+        "LATENCY_SIM_E2E_NDEBUG": "OFF"
+      }
+    },
+    {
+      "name": "bench",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CXL_SHM_ENABLE_LTO": "ON",
+        "LATENCY_SIM_COMPILE_OFF": "ON",
+        "LATENCY_SIM_E2E_NDEBUG": "ON",
+        "CXL_SHM_ENABLE_FRAME_POINTERS": "OFF"
+      }
+    },
+    {
+      "name": "bench-sim",
+      "inherits": "bench",
+      "cacheVariables": { "LATENCY_SIM_COMPILE_OFF": "OFF" }
+    },
+    {
+      "name": "bench-prof",
+      "inherits": "bench",
+      "cacheVariables": { "CXL_SHM_ENABLE_FRAME_POINTERS": "ON" }
+    },
+    {
+      "name": "asan",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CXL_SHM_ENABLE_LTO": "OFF",
+        "CXL_SHM_ENABLE_ASAN": "ON",
+        "CXL_SHM_MALLOC": "raw",
+        "LATENCY_SIM_COMPILE_OFF": "OFF",
+        "LATENCY_SIM_E2E_NDEBUG": "OFF"
+      }
+    },
+    {
+      "name": "valgrind",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CXL_SHM_ENABLE_LTO": "OFF",
+        "LATENCY_SIM_COMPILE_OFF": "OFF",
+        "LATENCY_SIM_VALGRIND_CHECK": "ON",
+        "LATENCY_SIM_E2E_NDEBUG": "OFF"
+      }
+    },
+    {
+      "name": "coherence",
+      "inherits": "dev",
+      "cacheVariables": { "CXL_SHM_SWCC_COHERENCE_CHECK": "ON" }
+    }
+  ],
+  "buildPresets": [
+    { "name": "dev", "configurePreset": "dev" },
+    { "name": "bench", "configurePreset": "bench" },
+    { "name": "bench-sim", "configurePreset": "bench-sim" },
+    { "name": "bench-prof", "configurePreset": "bench-prof" },
+    { "name": "asan", "configurePreset": "asan" },
+    { "name": "valgrind", "configurePreset": "valgrind" },
+    { "name": "coherence", "configurePreset": "coherence" }
+  ],
+  "testPresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" }
+    },
+    { "name": "coherence", "inherits": "base", "configurePreset": "coherence" },
+    { "name": "dev", "inherits": "base", "configurePreset": "dev" },
+    { "name": "asan", "inherits": "base", "configurePreset": "asan" },
+    { "name": "valgrind", "inherits": "base", "configurePreset": "valgrind" }
+  ]
+}

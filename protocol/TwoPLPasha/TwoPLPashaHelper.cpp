@@ -1,14 +1,17 @@
 #include "protocol/TwoPLPasha/TwoPLPashaHelper.h"
 
 namespace star {
-
-uint64_t TwoPLPashaMetadataLocalInit(bool is_tuple_valid = true)
-{
-	auto lmeta = new TwoPLPashaMetadataLocal();
-        lmeta->is_valid = is_tuple_valid;
-        return reinterpret_cast<uint64_t>(lmeta);
+bool PolicyClock::second_chance(TwoPLPashaMetadataShared *shared) {
+  uint8_t expected = 1;
+  return latency_sim::FixedLatencyAtomicCompareExchangeRaw(
+      &shared->second_chance, expected, uint8_t{0}, std::memory_order_relaxed,
+      std::memory_order_relaxed, hw);
 }
 
-TwoPLPashaHelper *twopl_pasha_global_helper = nullptr;
-
+void PolicyClock::TrackRecovered(TwoPLPashaMetadataLocal *local, TwoPLPashaMetadataShared *shared,
+                                 std::string_view key) {
+  auto *node = new ClockTrackerNode{local, shared, FixedBytesKey<32>::from(key)};
+  tracker.track(node);
+  local->set_node(node);
+}
 }

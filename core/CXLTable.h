@@ -1,205 +1,91 @@
-//
-// Created by Yi Lu on 7/18/18.
-//
-
 #pragma once
 
-#include "common/CCHashTable.h"
+#include <cstring>
+#include <stdexcept>
+#include <string_view>
+
 #include "common/btree_olc_cxl/BTreeOLC_CXL.h"
 
-#include <boost/interprocess/offset_ptr.hpp>
+namespace star {
+template <size_t MaxKeyBytes>
+struct FixedBytesKey {
+  static_assert(MaxKeyBytes == 8 || MaxKeyBytes == 16 || MaxKeyBytes == 32);
+  static constexpr size_t width = MaxKeyBytes;
+  uint16_t len;
+  char data[MaxKeyBytes];
 
-namespace star
-{
+  FixedBytesKey() = default;
+  FixedBytesKey(const FixedBytesKey &) = default;
+  FixedBytesKey &operator=(const FixedBytesKey &) = default;
 
-class CXLTableBase {
-    public:
-	virtual ~CXLTableBase() = default;
-
-	virtual void *search(const void *key) = 0;
-
-        virtual void scan(const void *min_key, std::function<bool(const void *, void *, bool)> scan_processor) = 0;
-
-	virtual bool insert(const void *key, void *row, bool is_placeholder = false) = 0;
-
-        virtual bool remove(const void *key, void *row) = 0;
-
-	virtual std::size_t tableID() = 0;
-
-	virtual std::size_t partitionID() = 0;
+  static FixedBytesKey from(std::string_view key) {
+    if (key.size() > MaxKeyBytes) throw std::invalid_argument("oversized Tigon key");
+    FixedBytesKey result{};
+    result.len = key.size();
+    if (result.len) std::memcpy(result.data, key.data(), result.len);
+    return result;
+  }
+  std::string_view view() const {
+    CX_CHECK(len <= MaxKeyBytes);
+    return {data, len};
+  }
+  template <MemoryDomain Domain>
+  LATENCY_SIM_FORCE_INLINE uint16_t shared_length() const {
+    return latency_sim::FixedLatencyAtomicLoadRaw(&len, std::memory_order_relaxed, Domain);
+  }
+  template <MemoryDomain Domain>
+  LATENCY_SIM_FORCE_INLINE int compare(std::string_view key, bool &restart) const {
+    auto n = shared_length<Domain>();
+    if (n > MaxKeyBytes) {
+      restart = true;
+      return 0;
+    }
+    latency_sim::FixedLatencySharedReadView bytes(Domain, data, n);
+    return bytes.sv().compare(key);
+  }
+  template <MemoryDomain Domain>
+  LATENCY_SIM_FORCE_INLINE bool stage(FixedBytesKey &out, bool &restart) const {
+    auto n = shared_length<Domain>();
+    if (n > MaxKeyBytes) {
+      restart = true;
+      return false;
+    }
+    out.len = n;
+    if (n) {
+      latency_sim::FixedLatencySharedReadView bytes(Domain, data, n);
+      std::memcpy(out.data, bytes.data(), n);
+    }
+    return true;
+  }
+  template <MemoryDomain Domain>
+  LATENCY_SIM_FORCE_INLINE bool stage(FixedBytesKey &out) const {
+    bool restart = false;
+    return stage<Domain>(out, restart);
+  }
 };
 
-template <class KeyType> class CXLTableHashMap : public CXLTableBase {
-    public:
-	virtual ~CXLTableHashMap() override = default;
-
-        CXLTableHashMap(CCHashTable *cxl_hashtable, std::size_t tableID, std::size_t partitionID)
-		: cxl_hashtable_(cxl_hashtable)
-                , tableID_(tableID)
-		, partitionID_(partitionID)
-	{
-	}
-
-	virtual void *search(const void *key) override
-        {
-                const auto &k = *static_cast<const KeyType *>(key);
-                return cxl_hashtable_->search(k.get_plain_key());
-        }
-
-        virtual void scan(const void *min_key, std::function<bool(const void *, void *, bool)> scan_processor) override
-        {
-                CHECK(0);
-        }
-
-	virtual bool insert(const void *key, void *row, bool is_placeholder = false) override
-        {
-                CHECK(is_placeholder == false);
-                const auto &k = *static_cast<const KeyType *>(key);
-                return cxl_hashtable_->insert(k.get_plain_key(), reinterpret_cast<char *>(row));
-        }
-
-        virtual bool remove(const void *key, void *row) override
-        {
-                const auto &k = *static_cast<const KeyType *>(key);
-                return cxl_hashtable_->remove(k.get_plain_key(), reinterpret_cast<char *>(row));
-        }
-
-	virtual std::size_t tableID() override
-        {
-                return tableID_;
-        }
-
-	virtual std::size_t partitionID() override
-        {
-                return partitionID_;
-        }
-
-    private:
-	CCHashTable *cxl_hashtable_;
-	std::size_t tableID_;
-	std::size_t partitionID_;
+template <MemoryPool Pool>
+struct BTreeOLCSlot {
+  static constexpr auto domain = Pool == MemoryPool::kHwcc ? hw : priv;
+  using Row = cxl_shm::CxlOffsetPtr<void, domain>;
+  Row row;
+  BTreeOLCSlot() = default;
+  BTreeOLCSlot(const BTreeOLCSlot &) = default;
+  BTreeOLCSlot &operator=(const BTreeOLCSlot &) = default;
+  static BTreeOLCSlot stage(uint64_t off) { return {Row::FromOffsetForLocalStaging(off)}; }
+  uint64_t offset() const { return row.RawOffsetForLocalStaging(); }
 };
 
-template <class KeyType, class KeyComparator> class CXLTableBTreeOLC : public CXLTableBase {
-    public:
-        static constexpr uint64_t update_threshold = 1024;
-        static constexpr uint64_t leaf_page_size = 4096;
-        static constexpr uint64_t inner_page_size = 4096;
+template <MemoryDomain Domain>
+using BTreeOLCValue = BTreeOLCSlot<btreeolc_cxl::TreePool<Domain>()>;
 
-        // std::atomic has implicitly deleted copy-constructor
-        // so we need to define a ValueType that supports it
-        struct BTreeOLCValue {
-                BTreeOLCValue() = default;
+static_assert(std::is_trivial_v<FixedBytesKey<8>>);
+static_assert(std::is_trivial_v<FixedBytesKey<16>>);
+static_assert(std::is_trivial_v<FixedBytesKey<32>>);
+static_assert(std::is_trivial_v<BTreeOLCValue<hw>> && sizeof(BTreeOLCValue<hw>) == 8);
+static_assert(std::is_trivial_v<BTreeOLCValue<priv>> && sizeof(BTreeOLCValue<priv>) == 8);
 
-                BTreeOLCValue(const BTreeOLCValue &value)
-                {
-                        this->row = value.row.get();
-                        this->is_valid.store(value.is_valid.load());
-                }
-
-                BTreeOLCValue &operator=(const BTreeOLCValue &value)
-                {
-                        this->row = value.row.get();
-                        this->is_valid.store(value.is_valid.load());
-                        return *this;
-                }
-
-                boost::interprocess::offset_ptr<void> row{ nullptr };
-                std::atomic<bool> is_valid{ false };
-        };
-
-        struct BTreeOLCValueComparator {
-                int operator()(const BTreeOLCValue &a, const BTreeOLCValue &b) const
-                {
-                        if (a.row.get() == b.row.get())
-                                return 0;
-                        else
-                                return 1;
-                }
-        };
-
-        using CXLBTree = btreeolc_cxl::BPlusTree<KeyType, BTreeOLCValue, KeyComparator, BTreeOLCValueComparator, update_threshold, leaf_page_size, inner_page_size>;
-
-	virtual ~CXLTableBTreeOLC() override = default;
-
-        CXLTableBTreeOLC(CXLBTree *cxl_btree, std::size_t tableID, std::size_t partitionID)
-                : cxl_btree_(cxl_btree)
-                , tableID_(tableID)
-		, partitionID_(partitionID)
-	{
-	}
-
-	virtual void *search(const void *key) override
-        {
-                const auto &k = *static_cast<const KeyType *>(key);
-
-                BTreeOLCValue value;
-                bool success = cxl_btree_->lookup(k, value);
-
-                if (success == true) {
-                        CHECK(value.is_valid == true);
-                        return value.row.get();
-                } else {
-                        return nullptr;
-                }
-        }
-
-        virtual void scan(const void *min_key, std::function<bool(const void *, void *, bool)> scan_processor) override
-        {
-                const auto &min_k = *static_cast<const KeyType *>(min_key);
-
-                auto processor = [&](const KeyType &key, BTreeOLCValue &value, bool is_last_tuple) -> bool {
-                        bool should_end = scan_processor(&key, value.row.get(), is_last_tuple);
-
-                        if (should_end == false) {
-                                return false;
-                        } else {
-                                return true;
-                        }
-		};
-
-                cxl_btree_->scanForUpdate(min_k, processor);
-        }
-
-	virtual bool insert(const void *key, void *row, bool is_placeholder = false) override
-        {
-                const auto &k = *static_cast<const KeyType *>(key);
-
-                BTreeOLCValue value;
-                value.row = row;
-                if (is_placeholder == true)
-                        value.is_valid.store(false);
-                else
-                        value.is_valid.store(true);
-
-		bool success = cxl_btree_->insert(k, value);
-		return success;
-        }
-
-        virtual bool remove(const void *key, void *row) override
-        {
-                const auto &k = *static_cast<const KeyType *>(key);
-
-                bool success = cxl_btree_->remove(k);
-                CHECK(success == true);
-
-                return success;
-        }
-
-	virtual std::size_t tableID() override
-        {
-                return tableID_;
-        }
-
-	virtual std::size_t partitionID() override
-        {
-                return partitionID_;
-        }
-
-    private:
-	CXLBTree *cxl_btree_;
-	std::size_t tableID_;
-	std::size_t partitionID_;
-};
-
-} // namespace star
+using btreeolc_cxl::InsertResult;
+template <size_t MaxKeyBytes>
+using CXLTableBTreeOLC = btreeolc_cxl::BPlusTree<FixedBytesKey<MaxKeyBytes>, BTreeOLCValue<hw>>;
+}

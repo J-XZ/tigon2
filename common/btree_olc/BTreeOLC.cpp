@@ -1,14 +1,13 @@
-#include "BTreeOLC.h"
+#include "core/Table.h"
 
-namespace btreeolc
-{
-
-uint32_t AllocateRWSpinLatchThreadId()
-{
-	static std::atomic<uint32_t> RWSpinLatchThreadIdAlloc{ 0 };
-	return RWSpinLatchThreadIdAlloc.fetch_add(1) + 1;
+namespace btreeolc_cxl {
+template class BPlusTreeStorage<star::FixedBytesKey<8>, star::BTreeOLCValue<star::priv>, MemoryPool::kOwnerPrivateSwcc>;
+template class BPlusTreeStorage<star::FixedBytesKey<16>, star::BTreeOLCValue<star::priv>, MemoryPool::kOwnerPrivateSwcc>;
+template class BPlusTreeStorage<star::FixedBytesKey<32>, star::BTreeOLCValue<star::priv>, MemoryPool::kOwnerPrivateSwcc>;
 }
 
-thread_local uint32_t RWSpinLatchThreadId = AllocateRWSpinLatchThreadId();
-
+namespace btreeolc {
+template class BPlusTree<star::FixedBytesKey<8>, star::BTreeOLCValue<star::priv>>;
+template class BPlusTree<star::FixedBytesKey<16>, star::BTreeOLCValue<star::priv>>;
+template class BPlusTree<star::FixedBytesKey<32>, star::BTreeOLCValue<star::priv>>;
 }

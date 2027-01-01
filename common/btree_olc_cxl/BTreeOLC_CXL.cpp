@@ -1,14 +1,8 @@
-#include "BTreeOLC_CXL.h"
+#include "core/CXLTable.h"
+#include "common/MPSCRingBuffer.h"
 
-namespace btreeolc_cxl
-{
-
-uint32_t AllocateRWSpinLatchThreadId()
-{
-	static std::atomic<uint32_t> RWSpinLatchThreadIdAlloc{ 0 };
-	return RWSpinLatchThreadIdAlloc.fetch_add(1) + 1;
-}
-
-thread_local uint32_t RWSpinLatchThreadId = AllocateRWSpinLatchThreadId();
-
+namespace btreeolc_cxl {
+template class BPlusTreeStorage<star::FixedBytesKey<8>, star::BTreeOLCValue<star::hw>, MemoryPool::kHwcc>;
+template class BPlusTreeStorage<star::FixedBytesKey<16>, star::BTreeOLCValue<star::hw>, MemoryPool::kHwcc>;
+template class BPlusTreeStorage<star::FixedBytesKey<32>, star::BTreeOLCValue<star::hw>, MemoryPool::kHwcc>;
 }

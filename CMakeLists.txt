@@ -1,44 +1,100 @@
-cmake_minimum_required(VERSION 3.2)
-project(tigon)
+cmake_minimum_required(VERSION 3.22)
+include(thirdparty_libs/cxl_shm_runtime/cmake/CxlShmBuildOptions.cmake)
+include(thirdparty_libs/cxl_shm_runtime/cmake/CxlShmLatencySim.cmake)
+cxl_shm_set_common_project_defaults()
+set(ENV{CCACHE_TEMPDIR} "${CMAKE_BINARY_DIR}")
+project(tigon LANGUAGES C CXX)
+if(NOT CMAKE_GENERATOR STREQUAL "Ninja")
+  message(FATAL_ERROR "Tigon requires Ninja")
+endif()
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+foreach(lang C CXX)
+  set(CMAKE_${lang}_COMPILER_LAUNCHER
+      "${CMAKE_COMMAND}" -E env "CCACHE_TEMPDIR=${CMAKE_BINARY_DIR}" "${CCACHE_PROGRAM}")
+endforeach()
 
-set(CMAKE_C_COMPILER /usr/bin/clang-15)
-set(CMAKE_CXX_COMPILER /usr/bin/clang++-15)
+cxl_shm_apply_default_build_flags()
+cxl_shm_enable_latency_sim()
+enable_testing()
+set(CXL_SHM_BUILD_TESTS OFF)
+add_subdirectory(thirdparty_libs/cxl_shm_runtime)
+add_subdirectory(thirdparty_libs/cxl_vm_infra)
+if(NOT LATENCY_SIM_E2E_NDEBUG AND NOT LATENCY_SIM_VALGRIND_CHECK)
+  set(CXL_KV_BENCH_BUILD_TESTS ON CACHE BOOL "" FORCE)
+else()
+  set(CXL_KV_BENCH_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+endif()
+add_subdirectory(thirdparty_libs/cxl_kv_bench)
+foreach(target experiment_config_dump latency_getter cxl_kv_bench_common
+               cxl_kv_bench_trace_runner cxl_kv_bench_e2e_microbench)
+  cxl_shm_enable_lto(${target})
+endforeach()
 
-set(CMAKE_C_STANDARD 14)
-set(CMAKE_CXX_STANDARD 14)
-set(CMAKE_CXX_STANDARD_REQUIRED True)
+add_library(tigon_core STATIC
+  common/CXLMemory.cpp
+  common/CXL_EBR.cpp
+  common/btree_olc/BTreeOLC.cpp
+  common/btree_olc_cxl/BTreeOLC_CXL.cpp)
+target_include_directories(tigon_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(tigon_core PUBLIC cxl_shm::allocator cxl_shm::ebr cxl_kv_bench_common)
+target_compile_options(tigon_core PRIVATE -Wall -Wextra)
+cxl_shm_enable_lto(tigon_core)
 
-set(CMAKE_CXX_FLAGS "-pthread -Wall -fno-omit-frame-pointer -pedantic -O3 -march=native -DNDEBUG -g3 \
-                    -Wno-long-long -Wno-unused-variable -Wno-unused-but-set-variable \
-                    -Wno-variadic-macros -Wno-unused-lambda-capture -Wno-c99-extensions \
-                    -Wno-zero-length-array -Wno-deprecated-declarations"
-)
-set(CMAKE_EXE_LINKER_FLAGS "-O3 -march=native -no-pie -fuse-ld=lld-15")
+find_library(TIGON_CRYPTO_LIBRARY NAMES crypto libcrypto.so.3 REQUIRED)
+add_library(tigon_kv STATIC
+  protocol/TwoPLPasha/TwoPLPashaHelper.cpp
+  kv/tigon_kv_engine.cc)
+target_include_directories(tigon_kv SYSTEM PUBLIC thirdparty_libs/cxl_kv_bench/include)
+target_link_libraries(tigon_kv PUBLIC tigon_core PRIVATE "${TIGON_CRYPTO_LIBRARY}")
+target_compile_options(tigon_kv PRIVATE -Wall -Wextra)
+cxl_shm_enable_lto(tigon_kv)
 
-# include path
-include_directories(
-        ${CMAKE_SOURCE_DIR}
-        ${CMAKE_SOURCE_DIR}/dependencies/cxlalloc
-)
+function(tigon_binary target source)
+  add_executable(${target} ${source})
+  target_include_directories(${target} SYSTEM PRIVATE
+    "${CXL_KV_BENCH_SDL_DIR}" thirdparty_libs/cxl_kv_bench/src)
+  target_link_libraries(${target} PRIVATE tigon_kv ${ARGN})
+  target_compile_options(${target} PRIVATE -Wall -Wextra)
+  cxl_shm_enable_lto(${target})
+endfunction()
 
-find_library(jemalloc_lib jemalloc)
+foreach(role 0 1)
+  foreach(suite kv_bench latency_canary)
+    set(target vm${role}_e2e_${suite})
+    tigon_binary(${target} tools/tigon_e2e_main.cc cxl_kv_bench::e2e_microbench)
+    target_compile_definitions(${target} PRIVATE E2E_VM_ROLE=${role} E2E_SUITE_NAME="${suite}")
+    if(suite STREQUAL "latency_canary")
+      target_compile_definitions(${target} PRIVATE TIGON_E2E_CANARY)
+    endif()
+  endforeach()
+endforeach()
+tigon_binary(e2e_trace_runner tools/tigon_trace_main.cc cxl_kv_bench::trace_runner)
 
-# all misc CPP files
-file(GLOB_RECURSE MISC_CPP_FILES common/*.cpp protocol/Pasha/*.cpp protocol/SundialPasha/*.cpp protocol/TwoPLPasha/*.cpp core/*.cpp)
-add_library(misc_cpp STATIC ${MISC_CPP_FILES})
-
-# TPCC benchmark
-add_executable(bench_tpcc bench_tpcc.cpp)
-target_link_libraries(bench_tpcc misc_cpp ${CMAKE_SOURCE_DIR}/dependencies/cxlalloc/libcxlalloc_static.a ${jemalloc_lib} glog gflags)
-
-# YCSB benchmark
-add_executable(bench_ycsb bench_ycsb.cpp)
-target_link_libraries(bench_ycsb misc_cpp ${CMAKE_SOURCE_DIR}/dependencies/cxlalloc/libcxlalloc_static.a ${jemalloc_lib} glog gflags)
-
-# # SmallBank benchmark
-# add_executable(bench_smallbank bench_smallbank.cpp)
-# target_link_libraries(bench_smallbank misc_cpp ${CMAKE_SOURCE_DIR}/dependencies/cxlalloc/libcxlalloc_static.a ${jemalloc_lib} glog gflags)
-
-# # TATP benchmark
-# add_executable(bench_tatp bench_tatp.cpp)
-# target_link_libraries(bench_tatp misc_cpp ${CMAKE_SOURCE_DIR}/dependencies/cxlalloc/libcxlalloc_static.a ${jemalloc_lib} glog gflags)
+if(NOT LATENCY_SIM_E2E_NDEBUG)
+  add_custom_target(unit_tests)
+  if(TARGET cxl_kv_bench_tests)
+    cxl_shm_enable_lto(cxl_kv_bench_tests)
+    tigon_binary(tigon_kv_unit_test tests/tigon_kv_unit_test.cc
+      cxl_kv_bench::trace_runner cxl_kv_bench::e2e_microbench)
+    add_dependencies(unit_tests cxl_kv_bench_tests tigon_kv_unit_test)
+    add_test(NAME tigon_kv_unit_test COMMAND tigon_kv_unit_test)
+    set_tests_properties(tigon_kv_unit_test PROPERTIES TIMEOUT 300)
+  endif()
+  if(CXL_SHM_SWCC_COHERENCE_CHECK)
+    tigon_binary(tigon_swcc_coherence_test tests/tigon_swcc_coherence_test.cc)
+    add_dependencies(unit_tests tigon_swcc_coherence_test)
+    add_test(NAME swcc_coherence COMMAND tigon_swcc_coherence_test)
+    set_tests_properties(swcc_coherence PROPERTIES TIMEOUT 300)
+  endif()
+  if(LATENCY_SIM_VALGRIND_CHECK)
+    tigon_binary(tigon_latencycheck_test tests/tigon_latencycheck_test.cc)
+    add_dependencies(unit_tests tigon_latencycheck_test)
+    add_test(NAME tigon_latencycheck
+      COMMAND bash ${CMAKE_SOURCE_DIR}/scripts/run_tigon_latencycheck_test.sh
+              $<TARGET_FILE:tigon_latencycheck_test>)
+    set_tests_properties(tigon_latencycheck PROPERTIES TIMEOUT 600)
+  endif()
+endif()

@@ -1,0 +1,35 @@
+{
+  "shared_memory": {
+    "size_mb": 32768,
+    "hwcc_size_mb": 256,
+    "swcc_size_mb": 8192,
+    "extra_swcc_size_mb": 0,
+    "backing_path": "/mnt/xz_shared_mem/ivshmem_shared_mem",
+    "device_path": "/dev/ivpci0"
+  },
+  "vm": {
+    "storage_path": "/mnt/xz_vm_storage",
+    "first_ip": "192.168.100.2",
+    "ssh_base_port": 10022
+  },
+  "tests": {
+    "e2e_kv_bench": {
+      "production": {
+        "small": 10000000,
+        "uniform": 8000000,
+        "large": 100000
+      },
+      "fixed_latency": {
+        "small": 400000,
+        "uniform": 400000,
+        "large": 4096
+      }
+    },
+    "e2e_latency_canary": 100000,
+    "ycsb": {
+      "record_count": 4000000,
+      "operation_count": 2000000,
+      "workloads": "a,b,c,d,e"
+    }
+  }
+}
