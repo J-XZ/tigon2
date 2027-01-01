@@ -58,13 +58,6 @@ class BPlusTree : public btreeolc_cxl::BPlusTree<KeyType, ValueType, star::priv>
   }
 
  public:
-  template <class Allocate>
-  InsertResult insert_lazy(const KeyType &key, Allocate &&allocate) {
-    return this->insertImpl(key, [&](BTreeLeaf *, size_t, size_t, WriteLock &, WriteLock &, ValueType &out) {
-      return allocate(out) ? Action::kCommit : Action::kAbort;
-    });
-  }
-
   template <class Prepare>
   InsertResult insert_and_process_adjacent_tuples(const KeyType &key, Prepare &&prepare) {
     return this->insertImpl(key, [&](BTreeLeaf *leaf, size_t pos, size_t n,
@@ -130,13 +123,6 @@ class BPlusTree : public btreeolc_cxl::BPlusTree<KeyType, ValueType, star::priv>
       leaf->update(pos, replacement);
       old = value;
       return Action::kCommit;
-    });
-  }
-
-  bool update_value(std::string_view key, ValueType replacement, ValueType &old) {
-    return update_value(key, old, [&](ValueType, ValueType &out) {
-      out = replacement;
-      return true;
     });
   }
 

@@ -26,7 +26,6 @@ class CXL_EBR {
   void Retire(Kind kind, void *ptr, size_t slot_bytes = 0, bool deleted = false);
   void SealAndTryReclaim();
   void TryReclaimOrphans();
-  uint64_t ReclaimedBytes() const { return reclaimed_.load(std::memory_order_relaxed); }
   uint64_t DeleteReclaimedBytes() const { return delete_reclaimed_.load(std::memory_order_relaxed); }
 
  private:
@@ -58,7 +57,7 @@ class CXL_EBR {
   std::mutex orphan_mutex_;
   std::deque<Batch> orphan_retired_;
   std::atomic<bool> has_orphans_{false};
-  std::atomic<uint64_t> reclaimed_{0}, delete_reclaimed_{0};
+  std::atomic<uint64_t> delete_reclaimed_{0};
 };
 
 class EbrGuard {

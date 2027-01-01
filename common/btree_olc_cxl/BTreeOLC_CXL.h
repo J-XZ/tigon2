@@ -736,14 +736,6 @@ class BPlusTreeStorage {
     return delivered;
   }
 
-  template <class Processor>
-  size_t scanOCC(std::string_view lowKey, bool strict_gt, std::string_view end, uint64_t limit,
-                 ScanBuffer &buffer, Processor &&processor) const {
-    return scanOCC(lowKey, strict_gt, end, limit, buffer,
-        [&](auto key, auto value, size_t i) { return processor.inspect(key, value, i); },
-        [&](auto key, auto value, size_t i) { return processor.emit(key, value, i); });
-  }
-
  private:
   CXLMemory &memory_;
   CXL_EBR &ebr_;

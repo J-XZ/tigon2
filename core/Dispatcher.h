@@ -43,24 +43,43 @@ class IncomingDispatcher {
     thread_.join();
   }
 
+  void quiesce() {
+    pause_flag_.store(true, std::memory_order_release);
+    while (!paused_.load(std::memory_order_acquire)) _mm_pause();
+  }
+
+  void resume() {
+    pause_flag_.store(false, std::memory_order_release);
+    while (paused_.load(std::memory_order_acquire)) _mm_pause();
+  }
+
  private:
   void run() {
     RequestPacket request;
     ResponsePacket response;
     uint32_t ticks = 0;
     while (!stop_flag_.load(std::memory_order_acquire)) {
+      if (pause_flag_.load(std::memory_order_acquire)) {
+        paused_.store(true, std::memory_order_release);
+        while (pause_flag_.load(std::memory_order_acquire) &&
+               !stop_flag_.load(std::memory_order_acquire)) _mm_pause();
+        paused_.store(false, std::memory_order_release);
+        continue;
+      }
       Scope scope(latency_sim::ExecutionClass::kBackground);
       MPSCRingBuffer::Request req;
-      if (ring_.dequeue(&request, sizeof(request), req)) {
+      const bool handled = ring_.dequeue(&request, sizeof(request), req);
+      if (handled) {
         auto bytes = handler_.handle(request, req.msg_bytes, response, ring_.MaxMessageBytes());
         ring_.SendResponse(req.src_node, req.src_worker, &response, bytes);
       }
-      if (helper_.memory.TakeMoveoutHint()) {
+      ++ticks;
+      if ((handled || !(ticks & 63)) && helper_.memory.TakeMoveoutHint()) {
         helper_.move_row_out(128);
         helper_.ebr.SealAndTryReclaim();
         helper_.memory.allocator.DrainAllCaches();
       }
-      if (!(++ticks % 1024)) helper_.ebr.TryReclaimOrphans();
+      if (!(ticks & 1023)) helper_.ebr.TryReclaimOrphans();
     }
   }
 
@@ -68,6 +87,7 @@ class IncomingDispatcher {
   MPSCRingBuffer &ring_;
   TwoPLPashaMessageHandler<N> handler_;
   std::atomic<bool> stop_flag_{false};
+  std::atomic<bool> pause_flag_{false}, paused_{false};
   std::thread thread_;
 };
 }

@@ -64,6 +64,8 @@ class Engine final : public TigonKvEngine {
   std::atomic<uint64_t> delete_requests_total_{0}, delete_succeeded_total_{0}, delete_not_found_total_{0};
   std::atomic<uint64_t> migration_rpc_count_{0}, scan_hole_rpc_count_{0};
   uint64_t phase_start_sync_us_ = 0;
+  bool has_phase_end_mem_ = false;
+  uint64_t end_ah_ = 0, end_as_ = 0, end_ch_ = 0, end_cs_ = 0;
 #ifndef LATENCY_SIM_COMPILE_OFF
   latency_sim::CounterSnapshot phase_start_sim_{}, phase_end_sim_{};
 #endif
@@ -324,6 +326,7 @@ class Engine final : public TigonKvEngine {
 
  public:
   void OnPhaseBarrierStart() override {
+    has_phase_end_mem_ = false;
 #ifndef LATENCY_SIM_COMPILE_OFF
     phase_start_sim_ = latency_sim::SnapshotCounters();
 #endif
@@ -341,6 +344,17 @@ class Engine final : public TigonKvEngine {
 #ifndef LATENCY_SIM_COMPILE_OFF
     phase_end_sim_ = latency_sim::SnapshotCounters();
 #endif
+    Scope scope(latency_sim::ExecutionClass::kBackground);
+    dispatcher_.quiesce();
+    memory_.PublishChunkFreeBytes();
+    memory_.PhaseStartSync();
+    end_ah_ = memory_.AllocatorFreeHwcc();
+    end_as_ = memory_.AllocatorFreeSwcc();
+    end_ch_ = memory_.ClusterChunkFreeHwcc();
+    end_cs_ = memory_.ClusterChunkFreeSwcc();
+    has_phase_end_mem_ = true;
+    memory_.PhaseStartSync();
+    dispatcher_.resume();
   }
 
   void PrintRpcLayout() const override {
@@ -353,8 +367,10 @@ class Engine final : public TigonKvEngine {
   void CollectSystemStats(TigonFields *out) const override {
     Scope scope(latency_sim::ExecutionClass::kBackground);
     auto field = [&](const std::string &key, uint64_t n) { out->emplace_back(key, std::to_string(n)); };
-    const auto ah = memory_.AllocatorFreeHwcc(), as = memory_.AllocatorFreeSwcc();
-    const auto ch = memory_.ClusterChunkFreeHwcc(), cs = memory_.ClusterChunkFreeSwcc();
+    const auto ah = has_phase_end_mem_ ? end_ah_ : memory_.AllocatorFreeHwcc();
+    const auto as = has_phase_end_mem_ ? end_as_ : memory_.AllocatorFreeSwcc();
+    const auto ch = has_phase_end_mem_ ? end_ch_ : memory_.ClusterChunkFreeHwcc();
+    const auto cs = has_phase_end_mem_ ? end_cs_ : memory_.ClusterChunkFreeSwcc();
     out->emplace_back("tigon_mode", prism_ ? "prism" : "original");
     out->emplace_back("partition_boundaries_sha256", sha_);
     field("hwcc_used_bytes", memory_.config.hwcc_bytes - ah - ch);

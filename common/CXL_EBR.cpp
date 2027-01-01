@@ -77,7 +77,7 @@ void CXL_EBR::Seal(Local &local) {
 }
 
 void CXL_EBR::Reclaim(const Batch &batch) {
-  uint64_t normal = 0, deleted = 0;
+  uint64_t deleted = 0;
   for (const auto &obj : batch.objects) {
     switch (obj.kind) {
       case Kind::kHwccPage:
@@ -96,9 +96,8 @@ void CXL_EBR::Reclaim(const Batch &batch) {
         memory_.SharedChunkPool.Free(obj.ptr, obj.slot_bytes);
         break;
     }
-    (obj.deleted ? deleted : normal) += obj.slot_bytes;
+    if (obj.deleted) deleted += obj.slot_bytes;
   }
-  if (normal) reclaimed_.fetch_add(normal, std::memory_order_relaxed);
   if (deleted) delete_reclaimed_.fetch_add(deleted, std::memory_order_relaxed);
 }
 

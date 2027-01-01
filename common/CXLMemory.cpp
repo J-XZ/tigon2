@@ -3,7 +3,6 @@
 #include <cxl_shm/shared_ebr.h>
 
 #include <algorithm>
-#include <thread>
 
 #include "common/MPSCRingBuffer.h"
 
@@ -26,20 +25,27 @@ MemoryConfig Checked(const MemoryConfig &c) {
 void *TryBlock(cxl_shm::SharedAllocator &allocator, MemoryPool pool, size_t bytes) {
   if (auto *p = allocator.TryAllocate(pool, bytes)) return p;
   for (unsigned round = 0; round < 16; ++round) {
-    const unsigned pauses = 1u << std::min(round + 1, 10u);
+    const unsigned pauses = 1u << std::min(round + 1, 6u);
     for (unsigned i = 0; i < pauses; ++i) _mm_pause();
-    if (round >= 8) std::this_thread::yield();
     if (auto *p = allocator.TryAllocate(pool, bytes)) return p;
-#ifdef NDEBUG
-    if (round == 3 && allocator.GetFreeMemory(pool) < bytes) return nullptr;
-#endif
   }
-  for (unsigned round = 0; round < 8; ++round) {
-    if (!allocator.GetMaxFreeBlock(pool)) return allocator.TryAllocate(pool, bytes);
+  const size_t slab_need = std::max<size_t>(
+      bytes, pool == MemoryPool::kHwcc ? cxl_shm::kHwccSlabBytes : cxl_shm::kSwccSlabBytes);
+  if (allocator.GetMaxFreeBlock(pool) < slab_need) {
+    for (unsigned round = 0; round < 4; ++round) {
+      if (auto *p = allocator.TryAllocate(pool, bytes)) return p;
+      if (round < 3) {
+        for (unsigned i = 0; i < 16; ++i) _mm_pause();
+      }
+    }
+    return nullptr;
+  }
+  for (unsigned round = 0; round < 7; ++round) {
     if (auto *p = allocator.TryAllocate(pool, bytes)) return p;
-    std::this_thread::yield();
+    for (unsigned i = 0; i < 32; ++i) _mm_pause();
+    if (allocator.GetMaxFreeBlock(pool) < slab_need) return allocator.TryAllocate(pool, bytes);
   }
-  return nullptr;
+  return allocator.TryAllocate(pool, bytes);
 }
 
 void CheckRowSize(size_t bytes) {
@@ -104,6 +110,10 @@ CXLMemory::CXLMemory(const MemoryConfig &c)
   }
 }
 
+CXLMemory::~CXLMemory() {
+  if (control) PublishChunkFreeBytes();
+}
+
 void CXLMemory::Publish() {
   if (fresh_init) bootstrap->init_state.store(2, std::memory_order_release);
 }
@@ -115,17 +125,25 @@ void CXLMemory::PhaseStartSync() {
   while (sync.load() < target) _mm_pause();
 }
 
+void CXLMemory::PublishChunkFreeBytes() {
+  Scope scope(latency_sim::ExecutionClass::kBackground);
+  control->node_chunk_free_hwcc_bytes[config.node_id].store(LocalChunkFreeHwcc(), std::memory_order_release);
+  control->node_chunk_free_swcc_bytes[config.node_id].store(LocalChunkFreeSwcc(), std::memory_order_release);
+}
+
 uint64_t CXLMemory::ClusterChunkFreeHwcc() const {
   uint64_t total = 0;
   for (uint32_t i = 0; i < config.node_count; ++i)
-    total += control->node_chunk_free_hwcc_bytes[i].load(std::memory_order_relaxed);
+    total += i == config.node_id ? LocalChunkFreeHwcc()
+                                 : control->node_chunk_free_hwcc_bytes[i].load(std::memory_order_acquire);
   return total;
 }
 
 uint64_t CXLMemory::ClusterChunkFreeSwcc() const {
   uint64_t total = 0;
   for (uint32_t i = 0; i < config.node_count; ++i)
-    total += control->node_chunk_free_swcc_bytes[i].load(std::memory_order_relaxed);
+    total += i == config.node_id ? LocalChunkFreeSwcc()
+                                 : control->node_chunk_free_swcc_bytes[i].load(std::memory_order_acquire);
   return total;
 }
 
@@ -186,13 +204,6 @@ char *FixedChunkPool::Base(void *ptr) const {
   return memory_.resolve<char>(domain_, off & ~(chunk_bytes_ - 1), chunk_bytes_);
 }
 
-void FixedChunkPool::Account(int64_t bytes) {
-  auto *c = memory_.control;
-  auto &counter = domain_ == MemoryPool::kHwcc ? c->node_chunk_free_hwcc_bytes[memory_.config.node_id]
-                                              : c->node_chunk_free_swcc_bytes[memory_.config.node_id];
-  counter.fetch_add(bytes, std::memory_order_relaxed);
-}
-
 void FixedChunkPool::Link(Chunk &chunk, size_t index) {
   chunk.prev = nullptr;
   chunk.next = partial_[index];
@@ -215,6 +226,7 @@ FixedChunkPool::Chunk &FixedChunkPool::Register(char *base, size_t bytes, size_t
   for (size_t i = 0; i < slots; i += 64)
     chunk.free_bits[i / 64] = slots - i >= 64 ? UINT64_MAX : (uint64_t{1} << (slots - i)) - 1;
   Link(chunk, index);
+  free_bytes_.fetch_add(chunk_bytes_, std::memory_order_relaxed);
   return chunk;
 }
 
@@ -224,6 +236,8 @@ void FixedChunkPool::Take(Chunk &chunk, size_t index, size_t slot) {
   CX_CHECK(word & mask);
   word &= ~mask;
   if (!--chunk.available) Unlink(chunk, index);
+  const auto prev = free_bytes_.fetch_sub(chunk.slot_bytes, std::memory_order_relaxed);
+  CX_CHECK(prev >= chunk.slot_bytes);
 }
 
 void FixedChunkPool::ReserveRecoveredSlot(size_t bytes, void *ptr) {
@@ -256,14 +270,12 @@ void *FixedChunkPool::TryAllocate(size_t bytes) {
       memory_.allocator.Free(domain_, p, chunk_bytes_);
       throw;
     }
-    Account(chunk_bytes_);
   }
   auto &chunk = *partial_[index];
   size_t w = 0;
   while (!chunk.free_bits[w]) ++w;
   const auto slot = 64 * w + __builtin_ctzll(chunk.free_bits[w]);
   Take(chunk, index, slot);
-  Account(-int64_t(bytes));
   return chunk.base + bytes * slot;
 }
 
@@ -286,11 +298,12 @@ void FixedChunkPool::Free(void *ptr, size_t bytes) {
   CX_CHECK(!(word & mask));
   word |= mask;
   if (!chunk.available++) Link(chunk, index);
-  Account(bytes);
+  free_bytes_.fetch_add(bytes, std::memory_order_relaxed);
   if (chunk.available == chunk_bytes_ / bytes) {
     Unlink(chunk, index);
     chunks_.erase(it);
-    Account(-int64_t(chunk_bytes_));
+    const auto prev = free_bytes_.fetch_sub(chunk_bytes_, std::memory_order_relaxed);
+    CX_CHECK(prev >= chunk_bytes_);
     memory_.allocator.Free(domain_, base, chunk_bytes_);
   }
 }

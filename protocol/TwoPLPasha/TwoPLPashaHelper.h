@@ -87,43 +87,12 @@ struct TwoPLPashaMetadataShared {
     while (!cas(lr, lr & ~kWriteLockMask, std::memory_order_release)) _mm_pause();
     unlock(word);
   }
-
-  RowAccessStatus PinRef() {
-    auto lr = locks();
-    for (;;) {
-      if (lr & kWriteLockMask) {
-        if (!(load() & kValid)) return RowAccessStatus::kRetry;
-        lr = locks();
-      } else if ((lr & UINT16_MAX) == UINT16_MAX) {
-        return RowAccessStatus::kBusy;
-      } else if (cas(lr, lr + 1, std::memory_order_acquire)) {
-        if (load() & kValid) return RowAccessStatus::kOk;
-        add(-1u, std::memory_order_release);
-        return RowAccessStatus::kRetry;
-      }
-      _mm_pause();
-    }
-  }
 };
 
 static_assert(sizeof(TwoPLPashaMetadataShared) == 16);
 static_assert(offsetof(TwoPLPashaMetadataShared, lock_ref) == 8 &&
               offsetof(TwoPLPashaMetadataShared, second_chance) == 12 &&
               offsetof(TwoPLPashaMetadataShared, value_len) == 14);
-
-class SmetaRefGuard {
- public:
-  explicit SmetaRefGuard(TwoPLPashaMetadataShared *s) : row_(s), status_(s->PinRef()) {}
-  SmetaRefGuard(const SmetaRefGuard &) = delete;
-  ~SmetaRefGuard() {
-    if (status_ == RowAccessStatus::kOk) row_->add(-1u, std::memory_order_release);
-  }
-  RowAccessStatus status() const { return status_; }
-
- private:
-  TwoPLPashaMetadataShared *row_;
-  RowAccessStatus status_;
-};
 
 struct TwoPLPashaMetadataLocal {
   uint32_t latch;
@@ -299,6 +268,7 @@ class TwoPLPashaHelper {
         l->set_node(nullptr);
       }
     });
+    memory.PublishChunkFreeBytes();
   }
 
   RowAccessStatus remote_read(Shared *s, std::string *out) {

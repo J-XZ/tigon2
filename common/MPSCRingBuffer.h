@@ -70,6 +70,7 @@ class MPSCRingBuffer {
     const size_t responses = nodes_ * workers_;
     auto *b = m.bootstrap;
     queues_ = m.resolve<Queue>(MemoryPool::kHwcc, b->ring_meta_offset.load(), sizeof(Queue) * nodes_);
+    local_head_ = queues_[self_].head.load(std::memory_order_relaxed);
     responses_ = m.resolve<RespSlotMeta>(MemoryPool::kHwcc, b->resp_meta_offset.load(),
                                          sizeof(RespSlotMeta) * responses);
     data_ = m.resolve<char>(MemoryPool::kSwcc, b->ring_data_offset.load(), stride_ * kRingSlots * nodes_);
@@ -123,8 +124,7 @@ class MPSCRingBuffer {
 
   bool dequeue(void *buf, size_t capacity, Request &request) {
     auto &q = queues_[self_];
-    const auto head = q.head.load(std::memory_order_relaxed);
-    const size_t pos = head % kRingSlots;
+    const size_t pos = local_head_ % kRingSlots;
     auto &slot = q.slots[pos];
     if (!Ready(slot)) {
       _mm_pause();
@@ -136,7 +136,7 @@ class MPSCRingBuffer {
     Index(request.src_node, request.src_worker);
     Read(buf, capacity, data_ + (self_ * kRingSlots + pos) * stride_, request.msg_bytes);
     Publish(slot, 0);
-    q.head.store(head + 1);
+    q.head.store(++local_head_, std::memory_order_relaxed);
     q.count.fetch_add(UINT64_MAX, std::memory_order_release);
     return true;
   }
@@ -173,5 +173,6 @@ class MPSCRingBuffer {
   Queue *queues_;
   RespSlotMeta *responses_;
   char *data_, *resp_data_;
+  uint64_t local_head_ = 0;
 };
 }

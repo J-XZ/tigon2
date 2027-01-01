@@ -15,10 +15,4 @@ struct MemoryConfig {
   uint64_t partition_boundaries_hash = 0;
   uint64_t max_value_bytes = UINT16_MAX;
 };
-
-struct Context : MemoryConfig {
-  bool enable_migration_optimization = true;
-  bool pre_migrate_all() const { return mode == TigonMode::kPrism; }
-  bool private_first() const { return mode == TigonMode::kOriginal; }
-};
 }

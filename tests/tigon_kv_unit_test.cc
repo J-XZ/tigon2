@@ -1,3 +1,5 @@
+#include <chrono>
+
 #include "tests/tigon_fixture.h"
 #include "tools/tigon_runner.h"
 #include "thirdparty_libs/YCSB-cpp/utils/utils.h"
@@ -253,7 +255,6 @@ void Exclusion(TigonMode mode) {
       std::string out;
       CX_CHECK(rows.remote_read(s, &out) == RowAccessStatus::kRetry);
       CX_CHECK(rows.remote_update(s, "bad") == PutStatus::kRetry);
-      CX_CHECK(s->PinRef() == RowAccessStatus::kRetry);
       CX_CHECK(s->locks() == Shared::kWriteLockMask && s->load() == word);
     }
     paused = nullptr;
@@ -350,6 +351,8 @@ void Reconnect(TigonMode mode) {
   {
     Fixture f(c);
     CX_CHECK(!f.memory.fresh_init && f.rows.clock.tracker.size() == 1);
+    CX_CHECK(f.memory.ClusterChunkFreeHwcc() == 4096 - 16);
+    CX_CHECK(f.memory.ClusterChunkFreeSwcc() == 2 * (8192 - 2048));
     {
       EbrGuard guard(f.ebr);
       auto *l = f.local("a");
@@ -524,6 +527,115 @@ void Pressure(MemoryConfig c, const Channel &sync) {
   }
 }
 
+void ChunkAccountingZeroHwccPollution() {
+  {
+    File file(original);
+    Fixture f(file.config);
+    void *warm = f.memory.TryAllocate(P, 64);
+    CX_CHECK(warm);
+    const auto s0 = latency_sim::SnapshotCounters();
+    void *p = f.memory.TryAllocate(P, 64);
+    CX_CHECK(p && f.memory.ClusterChunkFreeSwcc() == 8192 - 128);
+    f.memory.Free(P, p, 64);
+    CX_CHECK(f.memory.ClusterChunkFreeSwcc() == 8192 - 64);
+    const auto s1 = latency_sim::SnapshotCounters();
+    CX_CHECK(s1.Total(hw).read == s0.Total(hw).read && s1.Total(hw).write == s0.Total(hw).write);
+    f.memory.Free(P, warm, 64);
+  }
+  {
+    File file(original);
+    auto e = OpenTigonEngine(file.config);
+    e->RegisterWorkerThread(0, 0);
+    e->Put("k0", "v");
+    const auto e0 = latency_sim::SnapshotCounters();
+    for (int i = 1; i <= 8; ++i) e->Put("k" + std::to_string(i), "v");
+    std::string out;
+    for (int i = 1; i <= 8; ++i) CX_CHECK(e->Get("k" + std::to_string(i), &out) && out == "v");
+    const auto e1 = latency_sim::SnapshotCounters();
+    CX_CHECK(e1.At(fg, hw).write - e0.At(fg, hw).write == 2 * 16);
+    CX_CHECK(stat(*e, "chunk_pool_free_swcc_bytes") == 8192 - 9 * 64);
+    e->UnregisterWorkerThread();
+  }
+}
+
+void IdlePollingZeroHwccWrite(MemoryConfig c, const Channel &sync) {
+  auto e = OpenTigonEngine(c, {"m"});
+  e->RegisterWorkerThread(c.node_id, 0);
+  std::string out;
+  if (!c.node_id) {
+    e->Put("a", "v");
+    sync.signal();
+  } else {
+    sync.wait();
+    CX_CHECK(e->Get("a", &out) && out == "v");
+    CX_CHECK(stat(*e, "scc_clflush_count") > 0);
+  }
+  sync.barrier();
+  const auto before_start = latency_sim::SnapshotCounters();
+  e->OnPhaseBarrierStart();
+  e->PhaseStartSync();
+  const auto after_sync = latency_sim::SnapshotCounters();
+  const auto sync_hwcc_writes = after_sync.Total(hw).write - before_start.Total(hw).write;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
+  if (c.node_id) {
+    for (int i = 0; i < 16; ++i) CX_CHECK(e->Get("a", &out) && out == "v");
+  }
+  while (std::chrono::steady_clock::now() < deadline) _mm_pause();
+  const auto before_end = latency_sim::SnapshotCounters();
+  sync.barrier();
+  e->OnPhaseBarrierEnd();
+  constexpr auto bg = latency_sim::ExecutionClass::kBackground;
+  CX_CHECK(before_end.At(bg, hw).write == after_sync.At(bg, hw).write);
+  CX_CHECK(stat(*e, "phase_sim_hwcc_write") ==
+           sync_hwcc_writes + (before_end.At(fg, hw).write - after_sync.At(fg, hw).write));
+  if (c.node_id) CX_CHECK(stat(*e, "shared_fast_read_hits") == 16);
+
+#ifndef NDEBUG
+  e->OnPhaseBarrierStart();
+  e->PhaseStartSync();
+  if (!c.node_id) {
+    for (int i = 0; i < 32; ++i) {
+      auto k = key(i);
+      e->Put(k, "v");
+      CX_CHECK(e->DebugMoveIn(k));
+    }
+    peer = &sync;
+    Hooks::before_remove = [](Shared *s) {
+      paused = s;
+      peer->wait();
+      Hooks::before_remove = nullptr;
+      paused = nullptr;
+    };
+    sync.signal();
+    while (!paused.load()) _mm_pause();
+    sync.signal();
+  } else {
+    sync.wait();
+    Hooks::fail_migration = true;
+    e->Put("z", "v");
+    if (c.mode == original) CX_CHECK(!e->DebugMoveIn("z"));
+    Hooks::fail_migration = false;
+    sync.wait();
+    sync.signal();
+  }
+  e->OnPhaseBarrierEnd();
+  if (!c.node_id) {
+    CX_CHECK(!Hooks::before_remove.load() && stat(*e, "move_out_count") == 33);
+    peer = nullptr;
+  }
+  const std::array<uint64_t, 5> local{
+      stat(*e, "allocator_hwcc_free_bytes"), stat(*e, "allocator_swcc_free_bytes"),
+      stat(*e, "chunk_pool_free_hwcc_bytes"), stat(*e, "chunk_pool_free_swcc_bytes"),
+      stat(*e, "swcc_free")};
+  std::array<uint64_t, 5> remote;
+  CX_CHECK(write(sync.send, local.data(), sizeof(local)) == sizeof(local));
+  CX_CHECK(read(sync.receive, remote.data(), sizeof(remote)) == sizeof(remote));
+  CX_CHECK(local == remote);
+#endif
+  e->UnregisterWorkerThread();
+  sync.barrier();
+}
+
 void Accounting(MemoryConfig c, const Channel &sync) {
   auto e = OpenTigonEngine(c, {"m"});
   e->RegisterWorkerThread(c.node_id, 0);
@@ -579,7 +691,9 @@ void Accounting(MemoryConfig c, const Channel &sync) {
 
 int main() {
   Boundaries();
+  ChunkAccountingZeroHwccPollution();
   for (auto mode : {original, prism}) {
+    Pair(mode, IdlePollingZeroHwccWrite);
     Pair(mode, Interleavings);
     Pair(mode, Accounting);
     Pair(mode, Pressure);

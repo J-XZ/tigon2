@@ -2,8 +2,10 @@
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
+from bisect import bisect_right
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -13,6 +15,60 @@ sys.path[:0] = [str(INFRA / "scripts"), str(ROOT / "scripts/e2e")]
 
 from validate_vm_configs import ecg, validate_experiment_overlay
 import trace_contract as trace
+
+
+FORBIDDEN_SOURCE = re.compile(
+    r"\b(?:this_thread\s*::\s*yield|sched_yield|pthread_yield|sleep_for|sleep_until|usleep|nanosleep)\b"
+)
+CPP_TOKEN = re.compile(
+    r'//|/\*|(?<!\w)[uUL8]*R"(?P<delimiter>[^\s()\\]{0,16})\('
+    r"""|\b[0-9](?:[\w.]|'(?=\w))*|["']"""
+)
+
+
+def strip_cpp_literals_and_comments(source):
+    result = list(source)
+    pos = 0
+    while match := CPP_TOKEN.search(source, pos):
+        token = match.group()
+        pos = match.end()
+        if token[0].isdigit():
+            continue
+        if token in ('"', "'"):
+            while pos < len(source) and source[pos] != "\n":
+                ch = source[pos]
+                pos += 1
+                if ch == "\\":
+                    pos += 1
+                elif ch == token:
+                    break
+        else:
+            if token == "//":
+                terminator = "\n"
+            elif token == "/*":
+                terminator = "*/"
+            else:
+                terminator = ")" + match["delimiter"] + '"'
+            end = source.find(terminator, pos)
+            pos = len(source) if end < 0 else end + len(terminator)
+        result[match.start():pos] = re.sub(r"[^\n]", " ", source[match.start():pos])
+    return "".join(result)
+
+
+def validate_forbidden_source_tokens():
+    violations = []
+    for folder in ("common", "core", "protocol", "kv", "tools", "tests"):
+        for path in sorted((ROOT / folder).rglob("*")):
+            if path.suffix not in {".h", ".hpp", ".cc", ".cpp"} or not path.is_file():
+                continue
+            source = path.read_text()
+            splices = [m.start() - 2 * i for i, m in enumerate(re.finditer(r"\\\n", source))]
+            code = strip_cpp_literals_and_comments(source.replace("\\\n", ""))
+            for match in FORBIDDEN_SOURCE.finditer(code):
+                line = 1 + code.count("\n", 0, match.start()) + bisect_right(splices, match.start())
+                violations.append(f"{path.relative_to(ROOT)}:{line}: {match.group()}")
+    if violations:
+        raise ValueError("forbidden source tokens:\n" + "\n".join(violations))
 
 
 def exact_keys(obj, keys, label):
@@ -109,6 +165,7 @@ def main():
                     subprocess.run(["bash", "-n", path], check=True)
                 elif name.endswith(".py"):
                     compile(path.read_text(), str(path), "exec")
+        validate_forbidden_source_tokens()
         if args.config:
             validate_experiment_overlay(args.config, ROOT)
             validate_tests(ecg.resolve_base_config_path(args.config, ROOT))

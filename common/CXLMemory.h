@@ -5,6 +5,7 @@
 #include <latency_sim/scope.h>
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <mutex>
 #include <unordered_map>
@@ -45,7 +46,7 @@ struct HwScalar {
     return FixedLatencyAtomicFetchAddRaw(&value, delta, order, hw);
   }
   LATENCY_SIM_FORCE_INLINE uint64_t exchange(uint64_t v, std::memory_order order) {
-    uint64_t old = 0;
+    auto old = load(std::memory_order_relaxed);
     while (!latency_sim::FixedLatencyAtomicCompareExchangeRaw(
         &value, old, v, order, std::memory_order_relaxed, hw)) _mm_pause();
     return old;
@@ -80,6 +81,7 @@ class FixedChunkPool {
   void *TryAllocate(size_t slot_bytes);
   void Free(void *ptr, size_t slot_bytes);
   void ReserveRecoveredSlot(size_t slot_bytes, void *ptr);
+  uint64_t FreeBytes() const { return free_bytes_.load(std::memory_order_relaxed); }
 
  private:
   struct Chunk {
@@ -94,7 +96,6 @@ class FixedChunkPool {
   void Link(Chunk &chunk, size_t index);
   void Unlink(Chunk &chunk, size_t index);
   void Take(Chunk &chunk, size_t index, size_t slot);
-  void Account(int64_t bytes);
 
   CXLMemory &memory_;
   const MemoryPool domain_;
@@ -102,11 +103,13 @@ class FixedChunkPool {
   std::mutex mutex_;
   std::unordered_map<char *, Chunk> chunks_;
   std::array<Chunk *, 7> partial_{};
+  std::atomic<uint64_t> free_bytes_{0};
 };
 
 class CXLMemory {
  public:
   explicit CXLMemory(const MemoryConfig &config);
+  ~CXLMemory();
   void Publish();
   void *base() const { return pool.bar2_base(); }
 
@@ -131,18 +134,29 @@ class CXLMemory {
 
   uint64_t AllocatorFreeHwcc() const { return allocator.GetFreeMemory(MemoryPool::kHwcc); }
   uint64_t AllocatorFreeSwcc() const { return allocator.GetFreeMemory(MemoryPool::kSwcc); }
+  uint64_t LocalChunkFreeHwcc() const { return SmetaChunkPool.FreeBytes(); }
+  uint64_t LocalChunkFreeSwcc() const { return PrivChunkPool.FreeBytes() + SharedChunkPool.FreeBytes(); }
+  void PublishChunkFreeBytes();
   uint64_t ClusterChunkFreeHwcc() const;
   uint64_t ClusterChunkFreeSwcc() const;
-  uint64_t TotalFreeHwcc() const { return AllocatorFreeHwcc() + ClusterChunkFreeHwcc(); }
-  uint64_t TotalFreeSwcc() const { return AllocatorFreeSwcc() + ClusterChunkFreeSwcc(); }
   uint64_t HwccSoftBudgetPerNode() const { return usable_hwcc_ * 4 / 5 / config.node_count; }
   uint64_t HwccGlobalLowWatermark() const { return usable_hwcc_ / 5; }
   void HintMoveout(uint32_t node) {
     CX_CHECK(node < config.node_count);
-    control->moveout_hint[node].store(1, std::memory_order_release);
+    auto &hint = control->moveout_hint[node];
+    if (!hint.load(std::memory_order_relaxed)) hint.store(1, std::memory_order_release);
   }
   bool TakeMoveoutHint() {
-    return control->moveout_hint[config.node_id].exchange(0, std::memory_order_acquire) != 0;
+    auto &hint = control->moveout_hint[config.node_id];
+    auto old = hint.load(std::memory_order_relaxed);
+    if (!old) return false;
+    while (!latency_sim::FixedLatencyAtomicCompareExchangeRaw(
+        &hint.value, old, uint64_t{0}, std::memory_order_acquire,
+        std::memory_order_relaxed, hw)) {
+      if (!old) return false;
+      _mm_pause();
+    }
+    return true;
   }
   void PhaseStartSync();
 
@@ -150,8 +164,8 @@ class CXLMemory {
   cxl_shm::CxlMemoryPool pool;
   cxl_shm::SharedAllocator allocator;
   Bootstrap *const bootstrap;
-  ControlPage *control;
-  void *ebr_table;
+  ControlPage *control = nullptr;
+  void *ebr_table = nullptr;
   bool fresh_init = false;
   FixedChunkPool SmetaChunkPool, PrivChunkPool, SharedChunkPool;
 
